@@ -154,11 +154,14 @@ fn run(paths: &Paths, args: RunArgs) -> Result<ExitCode> {
 
 /// Runs the shim in the foreground so the guest console uses this terminal.
 fn run_interactive(paths: &Paths, spec: &VmSpec) -> Result<ExitCode> {
-    let dir = paths.root().join("interactive");
-    fs::create_dir_all(&dir)?;
+    let parent = paths.root().join("interactive");
+    fs::create_dir_all(&parent)?;
     fs::set_permissions(paths.root(), Permissions::from_mode(0o700))?;
-    fs::set_permissions(&dir, Permissions::from_mode(0o700))?;
-    let spec_path = dir.join(format!("{}-{}.json", spec.name, std::process::id()));
+    fs::set_permissions(&parent, Permissions::from_mode(0o700))?;
+    // The shim shares this directory with the guest, so it holds only this run's files.
+    let dir = parent.join(format!("{}-{}", spec.name, std::process::id()));
+    fs::create_dir(&dir).with_context(|| format!("creating {}", dir.display()))?;
+    let spec_path = dir.join("spec.json");
     fs::write(&spec_path, serde_json::to_vec_pretty(spec)?)?;
     let status = Command::new(shim_path()?)
         .arg("--spec")
@@ -168,7 +171,10 @@ fn run_interactive(paths: &Paths, spec: &VmSpec) -> Result<ExitCode> {
             microvm_types::shim_library_fallback_path(),
         )
         .status();
-    let _ = fs::remove_file(&spec_path);
+    for file in ["spec.json", "agent.sock"] {
+        let _ = fs::remove_file(dir.join(file));
+    }
+    let _ = fs::remove_dir(&dir);
     let status = status.context("starting microvm-shim")?;
     Ok(ExitCode::from(
         status.code().unwrap_or(1).clamp(0, 255) as u8

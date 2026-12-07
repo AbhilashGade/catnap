@@ -8,7 +8,7 @@ The layout follows Kata Containers (`src/libs`, `src/runtime-rs/crates`, `src/to
 |---|---|
 | `src/libs/krun-ffi` | Hand-written FFI for the libkrun C API, linked from `/opt/homebrew/lib` (override with `LIBKRUN_LIB_DIR`) |
 | `src/libs/microvm-types` | VM spec, control protocol, state paths |
-| `src/runtime-rs/crates/hypervisor` | Safe wrapper around a libkrun context |
+| `src/runtime-rs/crates/hypervisor` | `Hypervisor` trait and backends. `libkrun` (macOS, Linux) is the only one so far; Windows has none yet |
 | `src/runtime-rs/crates/shim` | `microvm-shim`: one process per VM, which becomes the VM |
 | `src/runtime-rs/crates/service` | `microvmd`: daemon listening on `~/.microvm/microvmd.sock` |
 | `src/tools/mvm` | `mvm`: the CLI |
@@ -49,5 +49,4 @@ libkrun exposes every port the guest listens on.
 
 - microvmd keeps VM state in memory. Restarting it forgets VMs, and stopping it stops running VMs.
 - The rootfs directory is shared with the guest as-is, so VMs on the same directory see each other's writes.
-- `mvm stop` can't shut a guest down cleanly yet. libkrun presses a virtual GPIO power key, but the libkrunfw 5.6.4 kernel has no gpio-keys input driver, so the guest never sees it. microvmd sends SIGKILL after 10 seconds.
-- Guest commands and environment values can't contain double quotes: libkrun passes them on the kernel command line. Use single quotes instead.
+- `mvm stop` asks the guest agent to stop the workload: SIGTERM, then SIGKILL 5 seconds later inside the guest. If the agent can't be reached, microvmd kills the shim after 10 seconds.

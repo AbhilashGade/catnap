@@ -1,6 +1,6 @@
 [package]
 name = "hypervisor"
-description = "Safe wrapper around libkrun"
+description = "Hypervisor trait and VMM backends (libkrun on macOS and Linux)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -8,5 +8,9 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
-krun-ffi.workspace = true
 thiserror.workspace = true
+
+# libkrun only exists for macOS and Linux; other platforms build without it.
+[target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
+krun-ffi.workspace = true
+libc.workspace = true

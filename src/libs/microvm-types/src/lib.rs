@@ -60,16 +60,6 @@ impl VmSpec {
         if let Some(bad) = self.env.iter().find(|e| !e.contains('=')) {
             return Err(format!("environment entry {bad:?} must be KEY=VALUE"));
         }
-        // libkrun passes the command and environment to the guest on the kernel
-        // command line, wrapped in double quotes, so an embedded `"` splits the value.
-        let guest_strings = std::iter::once(&self.exec)
-            .chain(&self.args)
-            .chain(&self.env);
-        if let Some(bad) = guest_strings.into_iter().find(|s| s.contains('"')) {
-            return Err(format!(
-                "{bad:?} contains a double quote, which libkrun cannot pass to the guest; use single quotes"
-            ));
-        }
         for mapping in &self.ports {
             validate_port_map(mapping)?;
         }
@@ -248,7 +238,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_double_quotes() {
+    fn allows_double_quotes() {
         let mut spec = VmSpec {
             name: "q".into(),
             rootfs: std::env::temp_dir().canonicalize().unwrap(),
@@ -262,8 +252,9 @@ mod tests {
             console_log: None,
         };
         assert!(spec.validate().is_ok());
-        spec.args[1] = r#"echo "bad""#.into();
-        assert!(spec.validate().is_err());
+        // The agent reads the command from spec.json, not the kernel command line.
+        spec.args[1] = r#"echo "fine""#.into();
+        assert!(spec.validate().is_ok());
     }
 
     #[test]

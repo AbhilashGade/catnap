@@ -138,6 +138,21 @@ async fn bind_socket(path: &Path) -> Result<UnixListener> {
     Ok(listener)
 }
 
+/// Asks the guest agent (vsock port 1024, exposed as `agent.sock`) to stop the workload.
+async fn request_agent_shutdown(socket: &Path) -> Result<()> {
+    let attempt = async {
+        let mut stream = UnixStream::connect(socket).await?;
+        stream.write_all(b"{\"op\":\"shutdown\"}\n").await?;
+        let mut line = String::new();
+        BufReader::new(stream).read_line(&mut line).await?;
+        anyhow::ensure!(line.contains(r#""status":"ok""#), "agent replied {line:?}");
+        anyhow::Ok(())
+    };
+    tokio::time::timeout(Duration::from_secs(2), attempt)
+        .await
+        .context("timed out waiting for the guest agent")?
+}
+
 impl Daemon {
     async fn serve(self: Arc<Self>, stream: UnixStream) -> Result<()> {
         let (reader, mut writer) = stream.into_split();
@@ -260,11 +275,19 @@ impl Daemon {
         if !vm.state.is_active() {
             bail!("microVM {name} is not running");
         }
-        // SIGTERM makes the shim ask the guest to shut down; SIGKILL ends it at once.
-        let sig = if force { libc::SIGKILL } else { libc::SIGTERM };
-        vm.signals
-            .send(sig)
-            .context("the shim monitor task has exited")?;
+        if force {
+            vm.signals
+                .send(libc::SIGKILL)
+                .context("the shim monitor task has exited")?;
+        } else if let Err(err) =
+            request_agent_shutdown(&self.paths.vm_dir(name).join("agent.sock")).await
+        {
+            // Fall back to libkrun's power key, which SIGTERM to the shim triggers.
+            warn!(%name, "guest agent unreachable ({err:#}), sending SIGTERM");
+            vm.signals
+                .send(libc::SIGTERM)
+                .context("the shim monitor task has exited")?;
+        }
         vm.state = VmState::Stopping;
         if !force {
             // The guest may ignore the shutdown request, so escalate after a grace period.

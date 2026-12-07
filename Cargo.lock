@@ -167,6 +167,7 @@ name = "hypervisor"
 version = "0.1.0"
 dependencies = [
  "krun-ffi",
+ "libc",
  "thiserror",
 ]
 
@@ -409,7 +410,6 @@ dependencies = [
  "anyhow",
  "clap",
  "hypervisor",
- "libc",
  "microvm-types",
  "serde_json",
 ]

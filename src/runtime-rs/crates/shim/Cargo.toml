@@ -15,6 +15,5 @@ path = "src/main.rs"
 anyhow.workspace = true
 clap.workspace = true
 hypervisor.workspace = true
-libc.workspace = true
 microvm-types.workspace = true
 serde_json.workspace = true

@@ -1,0 +1,22 @@
+# Built separately from the root workspace (like Kata's src/agent): it targets
+# the Linux guest, not macOS. See .cargo/config.toml for the target and linker.
+[workspace]
+
+[package]
+name = "microvm-agent"
+description = "Runs inside the guest: starts the workload and handles shutdown requests over vsock"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "Apache-2.0"
+publish = false
+
+# Same versions as the root workspace (checked against crates.io and OSV on 2026-12-07).
+[dependencies]
+libc = "0.2.191"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.157"
+
+[profile.release]
+lto = "thin"
+strip = true

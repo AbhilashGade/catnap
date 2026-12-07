@@ -3,7 +3,7 @@
 [workspace]
 
 [package]
-name = "microvm-agent"
+name = "catnap-agent"
 description = "Runs inside the guest: starts the workload and handles shutdown requests over vsock"
 version = "0.1.0"
 edition = "2024"

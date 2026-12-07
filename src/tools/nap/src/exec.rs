@@ -1,7 +1,7 @@
-//! `mvm exec`: runs a command in a running microVM through its guest agent.
+//! `nap exec`: runs a command in a running microVM through its guest agent.
 //!
-//! mvm connects straight to the VM's `agent.sock` (guest vsock port 1024), so
-//! microvmd is not involved. The wire format matches `src/agent/src/exec.rs`:
+//! nap connects straight to the VM's `agent.sock` (guest vsock port 1024), so
+//! napd is not involved. The wire format matches `src/agent/src/exec.rs`:
 //! one JSON request line, one JSON reply line, then frames of a 1-byte kind,
 //! a 4-byte big-endian length and the payload.
 
@@ -13,7 +13,7 @@ use std::thread;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use microvm_types::Paths;
+use catnap_types::Paths;
 
 // Host to guest.
 const STDIN: u8 = 0x01;
@@ -28,7 +28,7 @@ const MAX_FRAME: usize = 1 << 20;
 
 #[derive(clap::Args)]
 pub struct ExecArgs {
-    /// Name of a running microVM started through microvmd
+    /// Name of a running microVM started through napd
     pub name: String,
     /// Send this terminal's stdin to the command
     #[arg(short, long)]
@@ -50,7 +50,7 @@ pub struct ExecArgs {
 type Writer = Arc<Mutex<UnixStream>>;
 
 pub fn exec(paths: &Paths, args: ExecArgs) -> Result<ExitCode> {
-    microvm_types::validate_name(&args.name).map_err(anyhow::Error::msg)?;
+    catnap_types::validate_name(&args.name).map_err(anyhow::Error::msg)?;
     let socket = paths.vm_dir(&args.name).join("agent.sock");
     let stream = UnixStream::connect(&socket).with_context(|| {
         format!(

@@ -7,20 +7,20 @@ digraph architecture {
   subgraph cluster_host {
     label="macOS host (Apple Silicon)"; style=dashed;
 
-    mvm [label="mvm\n(CLI)"];
-    sock [label="~/.microvm/microvmd.sock\nJSON lines", shape=note, fillcolor="#fff8dc"];
-    microvmd [label="microvmd\n(daemon, tracks VMs)"];
-    state [label="~/.microvm/vms/<name>/\nspec.json, console.log, shim.log", shape=folder, fillcolor="#fff8dc"];
+    nap [label="nap\n(CLI)"];
+    sock [label="~/.catnap/napd.sock\nJSON lines", shape=note, fillcolor="#fff8dc"];
+    napd [label="napd\n(daemon, tracks VMs)"];
+    state [label="~/.catnap/vms/<name>/\nspec.json, console.log, shim.log", shape=folder, fillcolor="#fff8dc"];
 
     subgraph cluster_shim {
-      label="one microvm-shim process per VM\n(signed with hypervisor entitlement)"; style=filled; fillcolor="#eef4ff";
-      shim [label="microvm-shim"];
+      label="one catnap-shim process per VM\n(signed with hypervisor entitlement)"; style=filled; fillcolor="#eef4ff";
+      shim [label="catnap-shim"];
       libkrun [label="libkrun.dylib\n(VMM, Firecracker-derived)"];
       libkrunfw [label="libkrunfw.dylib\n(bundled Linux 6.12 kernel)"];
     }
 
     hvf [label="Hypervisor.framework", fillcolor="#e8f5e9"];
-    rootfs [label="rootfs directory\n~/.microvm/rootfs/alpine\n~/.microvm/rootfs/ubuntu-26.04", shape=folder, fillcolor="#fff8dc"];
+    rootfs [label="rootfs directory\n~/.catnap/rootfs/alpine\n~/.catnap/rootfs/ubuntu-26.04", shape=folder, fillcolor="#fff8dc"];
     net [label="host network stack", shape=ellipse];
   }
 
@@ -31,11 +31,11 @@ digraph architecture {
     workload [label="your command\n(/bin/sh, bash, ...)"];
   }
 
-  mvm -> sock [label="run / ps / stop / rm"];
-  sock -> microvmd;
-  microvmd -> state [label="writes"];
-  microvmd -> shim [label="spawns, signals,\nwaits for exit"];
-  mvm -> shim [label="run -i\n(foreground, no daemon)", style=dashed];
+  nap -> sock [label="run / ps / stop / rm"];
+  sock -> napd;
+  napd -> state [label="writes"];
+  napd -> shim [label="spawns, signals,\nwaits for exit"];
+  nap -> shim [label="run -i\n(foreground, no daemon)", style=dashed];
   shim -> libkrun [label="krun_* FFI\nthen krun_start_enter"];
   libkrun -> libkrunfw [label="dlopen"];
   libkrun -> hvf [label="vCPUs, memory"];

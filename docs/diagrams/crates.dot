@@ -5,15 +5,15 @@ digraph crates {
 
   subgraph cluster_libs { label="src/libs"; style=dashed;
     ffi [label="krun-ffi\nhand-written libkrun FFI", fillcolor="#e8f5e9"];
-    types [label="microvm-types\nVmSpec, Request/Response, Paths", fillcolor="#e8f5e9"];
+    types [label="catnap-types\nVmSpec, Request/Response, Paths", fillcolor="#e8f5e9"];
   }
   subgraph cluster_runtime { label="src/runtime-rs/crates"; style=dashed;
     hv [label="hypervisor\nsafe libkrun Context", fillcolor="#eef4ff"];
-    shim [label="shim\nbin: microvm-shim", fillcolor="#eef4ff"];
-    service [label="service\nbin: microvmd", fillcolor="#eef4ff"];
+    shim [label="shim\nbin: catnap-shim", fillcolor="#eef4ff"];
+    service [label="service\nbin: napd", fillcolor="#eef4ff"];
   }
   subgraph cluster_tools { label="src/tools"; style=dashed;
-    mvm [label="mvm\nbin: mvm", fillcolor="#fdecea"];
+    nap [label="nap\nbin: nap", fillcolor="#fdecea"];
     osb [label="osbuilder\nalpine-rootfs.sh, ubuntu-rootfs.sh", fillcolor="#fdecea"];
   }
   lib [label="/opt/homebrew/lib/libkrun.dylib", shape=cylinder, fillcolor="#fff8dc"];
@@ -23,8 +23,8 @@ digraph crates {
   shim -> hv;
   shim -> types;
   service -> types;
-  mvm -> types;
+  nap -> types;
   service -> shim [style=dashed, label="spawns"];
-  mvm -> shim [style=dashed, label="spawns (-i)"];
-  mvm -> service [style=dashed, label="socket"];
+  nap -> shim [style=dashed, label="spawns (-i)"];
+  nap -> service [style=dashed, label="socket"];
 }

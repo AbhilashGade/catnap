@@ -4,7 +4,7 @@
 //! After the `{"op":"exec",...}` request line the agent answers with one JSON
 //! line (`{"status":"ok"}` or `{"status":"error","message":...}`). From then on
 //! both directions carry frames: a 1-byte kind, a 4-byte big-endian payload
-//! length, then the payload. The host side is `src/tools/mvm/src/exec.rs`; keep
+//! length, then the payload. The host side is `src/tools/nap/src/exec.rs`; keep
 //! the two in sync.
 
 use std::ffi::c_int;

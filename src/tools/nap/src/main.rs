@@ -1,4 +1,4 @@
-//! mvm: command-line client for microvmd.
+//! nap: command-line client for napd.
 
 use std::fs::{self, File, Permissions};
 use std::io::{self, BufRead, BufReader, Write};
@@ -10,15 +10,15 @@ use std::thread;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
+use catnap_types::{Paths, Request, Response, VmSpec};
 use clap::{Args, Parser, Subcommand};
-use microvm_types::{Paths, Request, Response, VmSpec};
 
 mod exec;
 
 const DEFAULT_PATH: &str = "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 
 #[derive(Parser)]
-#[command(name = "mvm", about = "Create and manage libkrun microVMs")]
+#[command(name = "nap", about = "Create and manage libkrun microVMs")]
 struct Cli {
     #[command(subcommand)]
     command: Cmd,
@@ -28,7 +28,7 @@ struct Cli {
 enum Cmd {
     /// Boot a microVM from a root filesystem directory
     Run(RunArgs),
-    /// List microVMs managed by microvmd
+    /// List microVMs managed by napd
     Ps,
     /// Stop a microVM. Without --force the guest gets an orderly shutdown request
     Stop {
@@ -70,7 +70,7 @@ struct RunArgs {
     /// Working directory inside the guest
     #[arg(short, long)]
     workdir: Option<String>,
-    /// Run in the foreground with the guest console on this terminal, without microvmd
+    /// Run in the foreground with the guest console on this terminal, without napd
     #[arg(short, long)]
     interactive: bool,
     /// Command to run in the guest, after `--`
@@ -82,7 +82,7 @@ fn main() -> ExitCode {
     match run_cli() {
         Ok(code) => code,
         Err(err) => {
-            eprintln!("mvm: {err:#}");
+            eprintln!("nap: {err:#}");
             ExitCode::FAILURE
         }
     }
@@ -152,7 +152,7 @@ fn run(paths: &Paths, args: RunArgs) -> Result<ExitCode> {
             let pid = vm.pid.map_or_else(|| "?".to_string(), |p| p.to_string());
             println!("{} started (pid {pid})", vm.name);
         }
-        other => bail!("unexpected response from microvmd: {other:?}"),
+        other => bail!("unexpected response from napd: {other:?}"),
     }
     Ok(ExitCode::SUCCESS)
 }
@@ -173,43 +173,39 @@ fn run_interactive(paths: &Paths, spec: &VmSpec) -> Result<ExitCode> {
         .arg(&spec_path)
         .env(
             "DYLD_FALLBACK_LIBRARY_PATH",
-            microvm_types::shim_library_fallback_path(),
+            catnap_types::shim_library_fallback_path(),
         )
         .status();
     for file in ["spec.json", "agent.sock"] {
         let _ = fs::remove_file(dir.join(file));
     }
     let _ = fs::remove_dir(&dir);
-    let status = status.context("starting microvm-shim")?;
+    let status = status.context("starting catnap-shim")?;
     Ok(ExitCode::from(
         status.code().unwrap_or(1).clamp(0, 255) as u8
     ))
 }
 
 fn shim_path() -> Result<PathBuf> {
-    if let Some(path) = std::env::var_os("MICROVM_SHIM") {
+    if let Some(path) = std::env::var_os("CATNAP_SHIM") {
         return Ok(path.into());
     }
-    Ok(std::env::current_exe()?.with_file_name("microvm-shim"))
+    Ok(std::env::current_exe()?.with_file_name("catnap-shim"))
 }
 
 fn request(paths: &Paths, req: &Request) -> Result<Response> {
     let socket = paths.socket();
-    let stream = UnixStream::connect(&socket).with_context(|| {
-        format!(
-            "cannot reach microvmd at {} (is it running?)",
-            socket.display()
-        )
-    })?;
+    let stream = UnixStream::connect(&socket)
+        .with_context(|| format!("cannot reach napd at {} (is it running?)", socket.display()))?;
     let mut writer = &stream;
     serde_json::to_writer(&mut writer, req)?;
     writer.write_all(b"\n")?;
     let mut line = String::new();
     BufReader::new(&stream).read_line(&mut line)?;
     if line.is_empty() {
-        bail!("microvmd closed the connection without answering");
+        bail!("napd closed the connection without answering");
     }
-    match serde_json::from_str(&line).context("parsing microvmd response")? {
+    match serde_json::from_str(&line).context("parsing napd response")? {
         Response::Error { message } => bail!(message),
         response => Ok(response),
     }
@@ -217,7 +213,7 @@ fn request(paths: &Paths, req: &Request) -> Result<Response> {
 
 fn ps(paths: &Paths) -> Result<()> {
     let Response::Vms { vms } = request(paths, &Request::List)? else {
-        bail!("unexpected response from microvmd");
+        bail!("unexpected response from napd");
     };
     println!(
         "{:<20} {:<16} {:>7} {:>4} {:>7}  {:<20} COMMAND",
@@ -240,7 +236,7 @@ fn ps(paths: &Paths) -> Result<()> {
 }
 
 fn logs(paths: &Paths, name: &str, follow: bool) -> Result<()> {
-    microvm_types::validate_name(name).map_err(anyhow::Error::msg)?;
+    catnap_types::validate_name(name).map_err(anyhow::Error::msg)?;
     let path = paths.console_log(name);
     let mut file = File::open(&path)
         .with_context(|| format!("no console log for {name} at {}", path.display()))?;

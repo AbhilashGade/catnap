@@ -230,7 +230,7 @@ extern "C" fn request_shutdown(_signal: libc::c_int) {
 }
 
 /// Makes SIGTERM press libkrun's guest power key (macOS only in libkrun). The
-/// libkrunfw kernel ignores it today; microvmd stops VMs through the guest agent.
+/// libkrunfw kernel ignores it today; napd stops VMs through the guest agent.
 #[cfg(target_os = "macos")]
 fn shutdown_on_sigterm(ctx: &Context) -> Result<()> {
     // SAFETY: no pointers involved.

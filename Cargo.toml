@@ -2,11 +2,11 @@
 resolver = "3"
 members = [
     "src/libs/krun-ffi",
-    "src/libs/microvm-types",
+    "src/libs/catnap-types",
     "src/runtime-rs/crates/hypervisor",
     "src/runtime-rs/crates/shim",
     "src/runtime-rs/crates/service",
-    "src/tools/mvm",
+    "src/tools/nap",
 ]
 
 [workspace.package]
@@ -32,7 +32,7 @@ tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 
 hypervisor = { path = "src/runtime-rs/crates/hypervisor" }
 krun-ffi = { path = "src/libs/krun-ffi" }
-microvm-types = { path = "src/libs/microvm-types" }
+catnap-types = { path = "src/libs/catnap-types" }
 
 [profile.release]
 lto = "thin"

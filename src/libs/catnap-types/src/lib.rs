@@ -167,7 +167,7 @@ pub enum Response {
     Error { message: String },
 }
 
-/// State directory: `$MICROVM_HOME`, or `~/.microvm`.
+/// State directory: `$CATNAP_HOME`, or `~/.catnap`.
 #[derive(Debug, Clone)]
 pub struct Paths {
     root: PathBuf,
@@ -175,11 +175,11 @@ pub struct Paths {
 
 impl Paths {
     pub fn from_env() -> Result<Self, String> {
-        let root = match std::env::var_os("MICROVM_HOME") {
+        let root = match std::env::var_os("CATNAP_HOME") {
             Some(dir) => PathBuf::from(dir),
             None => dirs::home_dir()
                 .ok_or("cannot find the home directory")?
-                .join(".microvm"),
+                .join(".catnap"),
         };
         Ok(Self { root })
     }
@@ -189,7 +189,7 @@ impl Paths {
     }
 
     pub fn socket(&self) -> PathBuf {
-        self.root.join("microvmd.sock")
+        self.root.join("napd.sock")
     }
 
     pub fn vms_dir(&self) -> PathBuf {

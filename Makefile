@@ -1,8 +1,8 @@
 CARGO ?= cargo
 BIN_DIR := target/release
 ENTITLEMENTS := src/runtime-rs/crates/shim/entitlements.plist
-ROOTFS ?= $(HOME)/.microvm/rootfs/alpine
-UBUNTU_ROOTFS ?= $(HOME)/.microvm/rootfs/ubuntu-26.04
+ROOTFS ?= $(HOME)/.catnap/rootfs/alpine
+UBUNTU_ROOTFS ?= $(HOME)/.catnap/rootfs/ubuntu-26.04
 
 .PHONY: all build check rootfs rootfs-ubuntu clean
 
@@ -13,8 +13,8 @@ all: build
 build:
 	$(CARGO) build --release --workspace
 	cd src/agent && $(CARGO) build --release
-	cp src/agent/target/aarch64-unknown-linux-musl/release/microvm-agent $(BIN_DIR)/microvm-agent
-	codesign --force --sign - --entitlements $(ENTITLEMENTS) $(BIN_DIR)/microvm-shim
+	cp src/agent/target/aarch64-unknown-linux-musl/release/catnap-agent $(BIN_DIR)/catnap-agent
+	codesign --force --sign - --entitlements $(ENTITLEMENTS) $(BIN_DIR)/catnap-shim
 
 check:
 	$(CARGO) fmt --all -- --check

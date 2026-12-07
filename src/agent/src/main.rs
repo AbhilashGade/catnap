@@ -1,6 +1,6 @@
-//! microvm-agent: runs inside the guest as the process init.krun starts.
+//! catnap-agent: runs inside the guest as the process init.krun starts.
 //!
-//! It mounts the VM's state directory (virtio-fs tag `microvm`), reads the
+//! It mounts the VM's state directory (virtio-fs tag `catnap`), reads the
 //! workload from `spec.json`, runs it in its own process group, and exits with
 //! its exit code, which ends the VM. A `{"op":"shutdown"}` line on vsock port
 //! 1024 sends SIGTERM to the workload, then SIGKILL after a grace period.
@@ -20,8 +20,8 @@ use serde::Deserialize;
 
 mod exec;
 
-const SHARE_TAG: &str = "microvm";
-const SHARE_DIR: &str = "/run/microvm";
+const SHARE_TAG: &str = "catnap";
+const SHARE_DIR: &str = "/run/catnap";
 const AGENT_PORT: u32 = 1024;
 const GRACE: Duration = Duration::from_secs(5);
 
@@ -51,7 +51,7 @@ fn main() {
     match run() {
         Ok(code) => exit(code),
         Err((code, msg)) => {
-            eprintln!("microvm-agent: {msg}");
+            eprintln!("catnap-agent: {msg}");
             exit(code)
         }
     }
@@ -77,7 +77,7 @@ fn run() -> Result<i32, (i32, String)> {
             if libc::setpgid(0, 0) < 0 {
                 return Err(io::Error::last_os_error());
             }
-            // On a terminal (mvm run -i), make the workload the foreground group so
+            // On a terminal (nap run -i), make the workload the foreground group so
             // an interactive shell can read input. Errors (no controlling tty) are fine.
             if libc::isatty(0) == 1 {
                 libc::signal(libc::SIGTTOU, libc::SIG_IGN);

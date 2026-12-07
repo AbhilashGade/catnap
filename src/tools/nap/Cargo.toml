@@ -1,6 +1,6 @@
 [package]
-name = "mvm"
-description = "Command-line client for microvmd"
+name = "nap"
+description = "Command-line client for napd"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -11,5 +11,5 @@ publish.workspace = true
 anyhow.workspace = true
 clap.workspace = true
 libc.workspace = true
-microvm-types.workspace = true
+catnap-types.workspace = true
 serde_json.workspace = true

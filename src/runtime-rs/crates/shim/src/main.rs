@@ -1,12 +1,12 @@
-//! microvm-shim: boots one microVM described by a spec file.
+//! catnap-shim: boots one microVM described by a spec file.
 //!
 //! The shim picks a backend from the `hypervisor` crate (libkrun by default on
 //! macOS and Linux) and boots the VM in this process, which then exits with the
 //! guest workload's exit code.
 //!
-//! The guest runs `microvm-agent` rather than the workload. The agent binary is
+//! The guest runs `catnap-agent` rather than the workload. The agent binary is
 //! added to the guest's `/` without modifying the rootfs directory. The
-//! directory holding `spec.json` is shared read-only with tag `microvm`, and the
+//! directory holding `spec.json` is shared read-only with tag `catnap`, and the
 //! agent reads the workload from it. Guest vsock port 1024 is exposed on the
 //! host as `agent.sock` in that directory for shutdown requests.
 //!
@@ -17,13 +17,13 @@ use std::io::ErrorKind;
 use std::path::PathBuf;
 
 use anyhow::{Context as _, Result};
+use catnap_types::VmSpec;
 use clap::Parser;
 use hypervisor::{GuestFile, Share, VmConfig, VsockListener};
-use microvm_types::VmSpec;
 
-const AGENT_GUEST_PATH: &str = "microvm-agent";
+const AGENT_GUEST_PATH: &str = "catnap-agent";
 const AGENT_PORT: u32 = 1024;
-const SHARE_TAG: &str = "microvm";
+const SHARE_TAG: &str = "catnap";
 
 #[derive(Parser)]
 #[command(about = "Boots one microVM; the process becomes the VM")]
@@ -31,11 +31,11 @@ struct Args {
     /// VM spec as JSON, named spec.json inside a directory used only by this VM
     #[arg(long)]
     spec: PathBuf,
-    /// Static Linux microvm-agent binary. Defaults to the one next to the shim.
-    #[arg(long, env = "MICROVM_AGENT")]
+    /// Static Linux catnap-agent binary. Defaults to the one next to the shim.
+    #[arg(long, env = "CATNAP_AGENT")]
     agent: Option<PathBuf>,
     /// Hypervisor backend. Defaults to the platform default (libkrun on macOS and Linux).
-    #[arg(long, env = "MICROVM_HYPERVISOR")]
+    #[arg(long, env = "CATNAP_HYPERVISOR")]
     hypervisor: Option<String>,
     /// Backend log level, 0 (off) to 5 (trace)
     #[arg(long, default_value_t = 0, value_parser = clap::value_parser!(u32).range(0..=5))]
@@ -60,7 +60,7 @@ fn main() -> Result<()> {
 
     let agent_path = match args.agent {
         Some(path) => path,
-        None => std::env::current_exe()?.with_file_name("microvm-agent"),
+        None => std::env::current_exe()?.with_file_name("catnap-agent"),
     };
     let agent = std::fs::read(&agent_path)
         .with_context(|| format!("reading guest agent {}", agent_path.display()))?;

@@ -74,6 +74,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
 
 [[package]]
+name = "catnap-types"
+version = "0.1.0"
+dependencies = [
+ "dirs",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "cfg-if"
 version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -230,15 +239,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
 
 [[package]]
-name = "microvm-types"
-version = "0.1.0"
-dependencies = [
- "dirs",
- "serde",
- "serde_json",
-]
-
-[[package]]
 name = "mio"
 version = "1.2.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -250,13 +250,13 @@ dependencies = [
 ]
 
 [[package]]
-name = "mvm"
+name = "nap"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "catnap-types",
  "clap",
  "libc",
- "microvm-types",
  "serde_json",
 ]
 
@@ -386,9 +386,9 @@ name = "service"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "catnap-types",
  "clap",
  "libc",
- "microvm-types",
  "serde_json",
  "tokio",
  "tracing",
@@ -409,9 +409,9 @@ name = "shim"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "catnap-types",
  "clap",
  "hypervisor",
- "microvm-types",
  "serde_json",
 ]
 

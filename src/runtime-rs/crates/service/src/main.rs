@@ -1,8 +1,8 @@
-//! microvmd: the daemon that starts, tracks and stops microVMs.
+//! napd: the daemon that starts, tracks and stops microVMs.
 //!
-//! Clients send one JSON `Request` per line over `~/.microvm/microvmd.sock`
+//! Clients send one JSON `Request` per line over `~/.catnap/napd.sock`
 //! and get one JSON `Response` line back. Each microVM runs in its own
-//! `microvm-shim` process, because libkrun takes over the process that boots it.
+//! `catnap-shim` process, because libkrun takes over the process that boots it.
 
 use std::collections::HashMap;
 use std::fs::{self, File, Permissions};
@@ -13,8 +13,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail};
+use catnap_types::{Paths, Request, Response, VmInfo, VmSpec, VmState};
 use clap::Parser;
-use microvm_types::{Paths, Request, Response, VmInfo, VmSpec, VmState};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::process::Command;
@@ -29,8 +29,8 @@ const STOP_GRACE: Duration = Duration::from_secs(10);
 #[derive(Parser)]
 #[command(about = "Starts, tracks and stops libkrun microVMs")]
 struct Args {
-    /// Signed microvm-shim binary. Defaults to the one next to microvmd.
-    #[arg(long, env = "MICROVM_SHIM")]
+    /// Signed catnap-shim binary. Defaults to the one next to napd.
+    #[arg(long, env = "CATNAP_SHIM")]
     shim: Option<PathBuf>,
 }
 
@@ -74,7 +74,7 @@ async fn main() -> Result<()> {
     let paths = Paths::from_env().map_err(anyhow::Error::msg)?;
     let shim = match args.shim {
         Some(path) => path,
-        None => std::env::current_exe()?.with_file_name("microvm-shim"),
+        None => std::env::current_exe()?.with_file_name("catnap-shim"),
     };
     if !shim.is_file() {
         bail!("shim binary not found at {}", shim.display());
@@ -83,7 +83,7 @@ async fn main() -> Result<()> {
     create_private_dir(&paths.vms_dir())?;
     let socket = paths.socket();
     let listener = bind_socket(&socket).await?;
-    info!(socket = %socket.display(), shim = %shim.display(), "microvmd listening");
+    info!(socket = %socket.display(), shim = %shim.display(), "napd listening");
 
     let daemon = Arc::new(Daemon {
         paths,
@@ -124,10 +124,7 @@ fn create_private_dir(dir: &Path) -> Result<()> {
 async fn bind_socket(path: &Path) -> Result<UnixListener> {
     if path.exists() {
         if UnixStream::connect(path).await.is_ok() {
-            bail!(
-                "another microvmd is already listening on {}",
-                path.display()
-            );
+            bail!("another napd is already listening on {}", path.display());
         }
         fs::remove_file(path)
             .with_context(|| format!("removing stale socket {}", path.display()))?;
@@ -206,7 +203,7 @@ impl Daemon {
             .arg(&spec_path)
             .env(
                 "DYLD_FALLBACK_LIBRARY_PATH",
-                microvm_types::shim_library_fallback_path(),
+                catnap_types::shim_library_fallback_path(),
             )
             .stdin(Stdio::null())
             .stdout(shim_log.try_clone()?)
@@ -315,7 +312,7 @@ impl Daemon {
     }
 
     async fn remove(&self, name: &str) -> Result<()> {
-        microvm_types::validate_name(name).map_err(anyhow::Error::msg)?;
+        catnap_types::validate_name(name).map_err(anyhow::Error::msg)?;
         let mut vms = self.vms.lock().await;
         if vms.get(name).is_some_and(|vm| vm.state.is_active()) {
             bail!("microVM {name} is running; stop it first");

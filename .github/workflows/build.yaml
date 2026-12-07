@@ -22,7 +22,12 @@ jobs:
         with:
           persist-credentials: false
       - name: Install libkrun
-        run: brew install libkrun/krun/libkrun
+        # Homebrew refuses formulas from untrusted taps, and libkrun depends on
+        # virglrenderer-krun from the same tap.
+        run: |
+          brew tap libkrun/krun
+          brew trust libkrun/krun
+          brew install libkrun/krun/libkrun
       - uses: Swatinem/rust-cache@v2.9.3
         with:
           workspaces: |

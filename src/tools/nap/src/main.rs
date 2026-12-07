@@ -51,6 +51,8 @@ enum Cmd {
     Mount(mount::MountArgs),
     /// Detach a folder attached with `nap mount`
     Unmount(mount::UnmountArgs),
+    /// Drop cached data of a remote mounted with --cache, so remote changes show up
+    Refresh(mount::RefreshArgs),
 }
 
 #[derive(Args)]
@@ -117,6 +119,7 @@ fn run_cli() -> Result<ExitCode> {
         Cmd::Exec(args) => return exec::exec(&paths, args),
         Cmd::Mount(args) => mount::mount(&paths, args)?,
         Cmd::Unmount(args) => mount::unmount(&paths, args)?,
+        Cmd::Refresh(args) => mount::refresh(&paths, args)?,
     }
     Ok(ExitCode::SUCCESS)
 }

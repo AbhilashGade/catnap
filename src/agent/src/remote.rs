@@ -10,12 +10,14 @@
 
 use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
+use std::fs::File;
 use std::hash::{Hash, Hasher};
 use std::io::{self, ErrorKind, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -220,11 +222,26 @@ fn ensure_rcd(state: &mut State, env: &[String]) -> io::Result<u64> {
     ))
 }
 
-pub fn mount(remote: &str, target: &str, read_only: bool, env: &[String]) -> io::Result<()> {
+pub fn mount(
+    remote: &str,
+    target: &str,
+    read_only: bool,
+    env: &[String],
+    cache: Option<&str>,
+    warm_up: bool,
+) -> io::Result<()> {
     if !target.starts_with('/') {
         return Err(io::Error::new(
             ErrorKind::InvalidInput,
             "target must be absolute",
+        ));
+    }
+    if let Some(ttl) = cache
+        && (ttl.is_empty() || !ttl.chars().all(|c| c.is_ascii_alphanumeric() || c == '.'))
+    {
+        return Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            "cache TTL must look like 30s, 10m or 1h",
         ));
     }
     let mut state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
@@ -236,14 +253,99 @@ pub fn mount(remote: &str, target: &str, read_only: bool, env: &[String]) -> io:
     }
     std::fs::create_dir_all(target)?;
     let key = ensure_rcd(&mut state, env)?;
+    let (vfs_opt, mount_opt) = match cache {
+        None => (
+            serde_json::json!({"CacheMode": "writes", "WriteBack": "0s", "DirCacheTime": "0s", "ReadOnly": read_only}),
+            serde_json::json!({"AttrTimeout": "0s"}),
+        ),
+        Some(ttl) => (
+            serde_json::json!({"CacheMode": "full", "WriteBack": "0s", "DirCacheTime": ttl, "CacheMaxAge": ttl, "ReadOnly": read_only}),
+            serde_json::json!({"AttrTimeout": ttl}),
+        ),
+    };
     let body = serde_json::json!({
         "fs": remote,
         "mountPoint": target,
-        "vfsOpt": {"CacheMode": "writes", "WriteBack": "0s", "DirCacheTime": "0s", "ReadOnly": read_only},
-        "mountOpt": {"AttrTimeout": "0s"},
+        "vfsOpt": vfs_opt,
+        "mountOpt": mount_opt,
     });
     post(&state.daemons[&key].sock, "/mount/mount", &body.to_string())?;
     state.mounts.insert(target.to_string(), key);
+    // Warm without holding the lock, so other mounts aren't blocked.
+    drop(state);
+    if warm_up {
+        warm(target)?;
+    }
+    Ok(())
+}
+
+/// Lists the whole tree, then reads every file with 16 threads. Remote reads are
+/// latency-bound, so parallel readers fill the VFS cache much faster than one.
+fn warm(target: &str) -> io::Result<u64> {
+    let mut files = Vec::new();
+    let mut dirs = vec![PathBuf::from(target)];
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(&dir)? {
+            let entry = entry?;
+            let kind = entry.file_type()?;
+            if kind.is_dir() {
+                dirs.push(entry.path());
+            } else if kind.is_file() {
+                files.push(entry.path());
+            }
+        }
+    }
+    let queue = Mutex::new(files);
+    let total = AtomicU64::new(0);
+    std::thread::scope(|s| {
+        for _ in 0..16 {
+            s.spawn(|| {
+                loop {
+                    let next = queue.lock().unwrap_or_else(PoisonError::into_inner).pop();
+                    let Some(path) = next else { break };
+                    if let Ok(mut f) = File::open(&path)
+                        && let Ok(n) = io::copy(&mut f, &mut io::sink())
+                    {
+                        total.fetch_add(n, Ordering::Relaxed);
+                    }
+                }
+            });
+        }
+    });
+    Ok(total.load(Ordering::Relaxed))
+}
+
+/// Forgets rclone's cached listings for `target` and drops the guest kernel's
+/// dentry and page caches, so the next access asks the remote again.
+pub fn refresh(target: &str, warm_after: bool) -> io::Result<()> {
+    let sock = {
+        let state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
+        let key = state.mounts.get(target).ok_or_else(|| {
+            io::Error::new(ErrorKind::NotFound, format!("{target} has no remote mount"))
+        })?;
+        state
+            .daemons
+            .get(key)
+            .map(|d| d.sock.clone())
+            .ok_or_else(|| io::Error::other("the rclone daemon for this mount has exited"))?
+    };
+    let list = post(&sock, "/mount/listmounts", "{}")?;
+    let list: serde_json::Value = serde_json::from_str(&list).map_err(io::Error::other)?;
+    let fs = list["mountPoints"]
+        .as_array()
+        .and_then(|a| a.iter().find(|m| m["MountPoint"] == target))
+        .and_then(|m| m["Fs"].as_str())
+        .ok_or_else(|| io::Error::other("rclone does not list this mount"))?
+        .to_string();
+    post(
+        &sock,
+        "/vfs/forget",
+        &serde_json::json!({ "fs": fs }).to_string(),
+    )?;
+    std::fs::write("/proc/sys/vm/drop_caches", "3")?;
+    if warm_after {
+        warm(target)?;
+    }
     Ok(())
 }
 

@@ -26,6 +26,13 @@ pub struct MountArgs {
     /// live. RCLONE_* and AWS_* variables from this shell are passed to the guest in memory.
     #[arg(long)]
     pub remote: bool,
+    /// Cache listings, attributes and file contents in the guest for TTL (default 1h,
+    /// e.g. --cache=10m). Remote changes show up after TTL or `nap refresh`.
+    #[arg(long, value_name = "TTL", num_args = 0..=1, require_equals = true, default_missing_value = "1h", requires = "remote")]
+    pub cache: Option<String>,
+    /// With --cache: read every file once while mounting, so the first read is warm
+    #[arg(long, requires = "cache")]
+    pub warm: bool,
     /// Mount read-only in the guest
     #[arg(long)]
     pub read_only: bool,
@@ -39,6 +46,21 @@ pub struct UnmountArgs {
     /// The target was mounted with `nap mount --remote`
     #[arg(long)]
     pub remote: bool,
+}
+
+#[derive(clap::Args)]
+pub struct RefreshArgs {
+    pub name: String,
+    /// Guest path of a remote mounted with --cache
+    pub target: String,
+    /// Read every file again after refreshing
+    #[arg(long)]
+    pub warm: bool,
+}
+
+pub fn refresh(paths: &Paths, args: RefreshArgs) -> Result<()> {
+    let req = serde_json::json!({"op": "remote_refresh", "target": args.target, "warm": args.warm});
+    agent(paths, &args.name, req)
 }
 
 /// Staging entry name for a guest target: `/work/src` becomes `work_src`.
@@ -140,6 +162,8 @@ pub fn mount(paths: &Paths, args: MountArgs) -> Result<()> {
             "target": args.target,
             "read_only": args.read_only,
             "env": env,
+            "cache": args.cache,
+            "warm": args.warm,
         });
         return agent(paths, &args.name, req);
     }

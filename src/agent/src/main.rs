@@ -62,9 +62,21 @@ enum Request {
         read_only: bool,
         #[serde(default)]
         env: Vec<String>,
+        /// Cache TTL (e.g. `1h`). None keeps the mount live and uncached.
+        #[serde(default)]
+        cache: Option<String>,
+        /// Read every file once after mounting to fill the cache.
+        #[serde(default)]
+        warm: bool,
     },
     RemoteUnmount {
         target: String,
+    },
+    /// Drops cached listings of a cached remote mount so remote changes show up.
+    RemoteRefresh {
+        target: String,
+        #[serde(default)]
+        warm: bool,
     },
 }
 
@@ -333,8 +345,18 @@ fn handle(conn: File) {
                 target,
                 read_only,
                 env,
-            }) => reply(remote::mount(&remote, &target, read_only, &env)),
+                cache,
+                warm,
+            }) => reply(remote::mount(
+                &remote,
+                &target,
+                read_only,
+                &env,
+                cache.as_deref(),
+                warm,
+            )),
             Ok(Request::RemoteUnmount { target }) => reply(remote::unmount(&target)),
+            Ok(Request::RemoteRefresh { target, warm }) => reply(remote::refresh(&target, warm)),
             Err(err) => {
                 serde_json::json!({ "status": "error", "message": err.to_string() }).to_string()
             }

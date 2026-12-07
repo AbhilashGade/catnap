@@ -29,11 +29,11 @@ curl -fsSL "$base/$file" -o "$tmp/$file"
 curl -fsSL "https://keyserver.ubuntu.com/pks/lookup?op=get&search=0x$fpr" -o "$tmp/key.asc"
 
 gpg -q --import "$tmp/key.asc" 2>/dev/null
-if ! gpg --with-colons --fingerprint | awk -F: '$1 == "fpr" { print $10 }' | grep -qx "$fpr"; then
+if ! grep -qx "$fpr" <<< "$(gpg --with-colons --fingerprint | awk -F: '$1 == "fpr" { print $10 }')"; then
   echo "error: downloaded key does not have fingerprint $fpr" >&2
   exit 1
 fi
-if ! gpg --status-fd 1 --verify "$tmp/SHA256SUMS.gpg" "$tmp/SHA256SUMS" 2>/dev/null | grep -q "^\[GNUPG:\] VALIDSIG $fpr "; then
+if ! grep -q "^\[GNUPG:\] VALIDSIG $fpr " <<< "$(gpg --status-fd 1 --verify "$tmp/SHA256SUMS.gpg" "$tmp/SHA256SUMS" 2>/dev/null)"; then
   echo "error: SHA256SUMS signature is not valid for key $fpr" >&2
   exit 1
 fi

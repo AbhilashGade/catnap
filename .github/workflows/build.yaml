@@ -1,0 +1,78 @@
+# Build, lint and test. GitHub's macOS runners have no nested virtualization,
+# so this builds and tests catnap but does not boot guests.
+name: build
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  macos:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install libkrun
+        run: brew install libkrun/krun/libkrun
+      - uses: Swatinem/rust-cache@v2.9.3
+        with:
+          workspaces: |
+            .
+            src/agent
+      - name: fmt, clippy and tests
+        run: make check
+      - name: Release build and sign the shim
+        run: make build
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: catnap-macos-arm64
+          path: |
+            target/release/nap
+            target/release/napd
+            target/release/catnap-shim
+            target/release/catnap-agent
+          if-no-files-found: error
+
+  agent:
+    # Native arm64 Linux runner, matching the guest architecture.
+    runs-on: ubuntu-24.04-arm
+    defaults:
+      run:
+        working-directory: src/agent
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@v2.9.3
+        with:
+          workspaces: src/agent
+      - run: cargo clippy --release -- -D warnings
+      - run: cargo build --release
+      - name: Check the binary is static
+        run: grep -q 'statically linked' <<< "$(file target/aarch64-unknown-linux-musl/release/catnap-agent)"
+
+  cross-check:
+    # The hypervisor runtime must keep compiling on every platform it targets.
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [aarch64-unknown-linux-gnu, x86_64-unknown-linux-gnu, x86_64-pc-windows-msvc]
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup target add ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2.9.3
+        with:
+          key: ${{ matrix.target }}
+      - run: cargo clippy -p hypervisor -p shim --target ${{ matrix.target }} -- -D warnings

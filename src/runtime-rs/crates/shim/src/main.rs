@@ -25,6 +25,8 @@ const AGENT_GUEST_PATH: &str = "catnap-agent";
 const AGENT_PORT: u32 = 1024;
 const SHARE_TAG: &str = "catnap";
 const STAGING_TAG: &str = "catnap-mnt";
+/// Read-only directory of guest tools (rclone) next to the shim, shared if present.
+const TOOLS_TAG: &str = "catnap-tools";
 
 #[derive(Parser)]
 #[command(about = "Boots one microVM; the process becomes the VM")]
@@ -83,7 +85,7 @@ fn main() -> Result<()> {
     std::fs::create_dir_all(&staging).with_context(|| format!("creating {}", staging.display()))?;
 
     // The agent applies the command, environment and working directory from spec.json.
-    let config = VmConfig {
+    let mut config = VmConfig {
         cpus: spec.cpus,
         memory_mib: spec.memory_mib,
         rootfs: spec.rootfs.clone(),
@@ -113,6 +115,14 @@ fn main() -> Result<()> {
         console_log: spec.console_log.clone(),
         log_level: args.log_level,
     };
+    let tools = std::env::current_exe()?.with_file_name("guest-tools");
+    if tools.is_dir() {
+        config.shares.push(Share {
+            tag: TOOLS_TAG.to_string(),
+            host_dir: tools,
+            read_only: true,
+        });
+    }
     let err = hv.boot(&config);
     Err(anyhow::Error::new(err).context(format!(
         "booting microVM {} with {}",

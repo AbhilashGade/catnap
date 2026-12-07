@@ -4,9 +4,13 @@ ENTITLEMENTS := src/runtime-rs/crates/shim/entitlements.plist
 ROOTFS ?= $(HOME)/.catnap/rootfs/alpine
 UBUNTU_ROOTFS ?= $(HOME)/.catnap/rootfs/ubuntu-26.04
 
-.PHONY: all build check rootfs rootfs-ubuntu clean
+.PHONY: all build check rootfs rootfs-ubuntu rclone clean
 
 all: build
+
+# Verified rclone for `nap mount --remote`, shared read-only into every guest.
+rclone:
+	src/tools/osbuilder/fetch-rclone.sh $(BIN_DIR)/guest-tools
 
 # Hypervisor.framework refuses to run unless the process carries the
 # com.apple.security.hypervisor entitlement, so the shim is re-signed after every build.

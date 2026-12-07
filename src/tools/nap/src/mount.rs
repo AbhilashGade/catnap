@@ -22,6 +22,10 @@ pub struct MountArgs {
     pub source: PathBuf,
     /// Absolute path inside the guest
     pub target: String,
+    /// Treat SOURCE as an rclone remote (e.g. `:s3,env_auth=true:bucket`) and mount it
+    /// live. RCLONE_* and AWS_* variables from this shell are passed to the guest in memory.
+    #[arg(long)]
+    pub remote: bool,
     /// Mount read-only in the guest
     #[arg(long)]
     pub read_only: bool,
@@ -32,6 +36,9 @@ pub struct UnmountArgs {
     pub name: String,
     /// Absolute path inside the guest
     pub target: String,
+    /// The target was mounted with `nap mount --remote`
+    #[arg(long)]
+    pub remote: bool,
 }
 
 /// Staging entry name for a guest target: `/work/src` becomes `work_src`.
@@ -103,6 +110,20 @@ fn clone_tree(src: &Path, dst: &Path) -> Result<()> {
 }
 
 pub fn mount(paths: &Paths, args: MountArgs) -> Result<()> {
+    if args.remote {
+        let env: Vec<String> = std::env::vars()
+            .filter(|(k, _)| k.starts_with("RCLONE_") || k.starts_with("AWS_"))
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect();
+        let req = serde_json::json!({
+            "op": "remote_mount",
+            "remote": args.source.to_string_lossy(),
+            "target": args.target,
+            "read_only": args.read_only,
+            "env": env,
+        });
+        return agent(paths, &args.name, req);
+    }
     let staging = fs::canonicalize(paths.vm_dir(&args.name).join("mnt"))
         .with_context(|| format!("{} has no staging directory (restart it once)", args.name))?;
     let source = fs::canonicalize(&args.source)
@@ -127,6 +148,10 @@ pub fn mount(paths: &Paths, args: MountArgs) -> Result<()> {
 }
 
 pub fn unmount(paths: &Paths, args: UnmountArgs) -> Result<()> {
+    if args.remote {
+        let req = serde_json::json!({"op": "remote_unmount", "target": args.target});
+        return agent(paths, &args.name, req);
+    }
     let s = slot(&args.target)?;
     agent(
         paths,

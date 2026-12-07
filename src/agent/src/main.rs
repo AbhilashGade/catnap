@@ -19,6 +19,7 @@ use std::time::Duration;
 use serde::Deserialize;
 
 mod exec;
+mod remote;
 
 const SHARE_TAG: &str = "catnap";
 const SHARE_DIR: &str = "/run/catnap";
@@ -51,6 +52,18 @@ enum Request {
     },
     /// Detaches whatever is mounted at `target`.
     Unmount {
+        target: String,
+    },
+    /// Live rclone mount of `remote` (e.g. `:s3,env_auth=true:bucket`) at `target`.
+    RemoteMount {
+        remote: String,
+        target: String,
+        #[serde(default)]
+        read_only: bool,
+        #[serde(default)]
+        env: Vec<String>,
+    },
+    RemoteUnmount {
         target: String,
     },
 }
@@ -211,6 +224,7 @@ fn run() -> Result<i32, (i32, String)> {
     WORKLOAD_PGID.store(child.id() as i32, Ordering::SeqCst);
     exec::mount_devpts();
     mount_staging();
+    remote::mount_tools();
     thread::spawn(move || serve(listener));
 
     let status = child
@@ -314,6 +328,13 @@ fn handle(conn: File) {
                 read_only,
             }) => reply(bind_mount(&source, &target, read_only)),
             Ok(Request::Unmount { target }) => reply(unmount(&target)),
+            Ok(Request::RemoteMount {
+                remote,
+                target,
+                read_only,
+                env,
+            }) => reply(remote::mount(&remote, &target, read_only, &env)),
+            Ok(Request::RemoteUnmount { target }) => reply(remote::unmount(&target)),
             Err(err) => {
                 serde_json::json!({ "status": "error", "message": err.to_string() }).to_string()
             }

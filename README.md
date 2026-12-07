@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="docs/assets/icon.png" alt="microvm icon" width="160">
+</p>
+
 # microvm
 
 Linux microVMs on Apple Silicon, managed from Rust. VMs boot with

@@ -1,0 +1,38 @@
+[workspace]
+resolver = "3"
+members = [
+    "src/libs/krun-ffi",
+    "src/libs/microvm-types",
+    "src/runtime-rs/crates/hypervisor",
+    "src/runtime-rs/crates/shim",
+    "src/runtime-rs/crates/service",
+    "src/tools/mvm",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "Apache-2.0"
+publish = false
+
+# Checked on 2026-12-07: latest stable release on crates.io, not yanked,
+# no advisories in OSV (which includes RustSec).
+[workspace.dependencies]
+anyhow = "1.0.105"
+clap = { version = "4.6.10", features = ["derive", "env"] }
+dirs = "7.0.0"
+libc = "0.2.191"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.157"
+thiserror = "2.0.21"
+tokio = { version = "1.54.1", features = ["io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+
+hypervisor = { path = "src/runtime-rs/crates/hypervisor" }
+krun-ffi = { path = "src/libs/krun-ffi" }
+microvm-types = { path = "src/libs/microvm-types" }
+
+[profile.release]
+lto = "thin"

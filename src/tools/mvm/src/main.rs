@@ -1,0 +1,246 @@
+//! mvm: command-line client for microvmd.
+
+use std::fs::{self, File, Permissions};
+use std::io::{self, BufRead, BufReader, Write};
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::UnixStream;
+use std::path::PathBuf;
+use std::process::{Command, ExitCode};
+use std::thread;
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail};
+use clap::{Args, Parser, Subcommand};
+use microvm_types::{Paths, Request, Response, VmSpec};
+
+const DEFAULT_PATH: &str = "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+
+#[derive(Parser)]
+#[command(name = "mvm", about = "Create and manage libkrun microVMs")]
+struct Cli {
+    #[command(subcommand)]
+    command: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Boot a microVM from a root filesystem directory
+    Run(RunArgs),
+    /// List microVMs managed by microvmd
+    Ps,
+    /// Stop a microVM. Without --force the guest gets an orderly shutdown request
+    Stop {
+        name: String,
+        #[arg(long)]
+        force: bool,
+    },
+    /// Remove a stopped microVM and its logs
+    Rm { name: String },
+    /// Print a microVM's console output
+    Logs {
+        name: String,
+        #[arg(short, long)]
+        follow: bool,
+    },
+}
+
+#[derive(Args)]
+struct RunArgs {
+    /// Name of the microVM
+    #[arg(long)]
+    name: String,
+    /// Host directory to use as the guest root filesystem
+    #[arg(long)]
+    rootfs: PathBuf,
+    #[arg(long, default_value_t = 1)]
+    cpus: u8,
+    /// Memory in MiB
+    #[arg(long, default_value_t = 512)]
+    memory: u32,
+    /// Publish a guest TCP port on the host (repeatable)
+    #[arg(short = 'p', long = "publish", value_name = "HOST:GUEST")]
+    ports: Vec<String>,
+    /// Set a guest environment variable (repeatable)
+    #[arg(short, long, value_name = "KEY=VALUE")]
+    env: Vec<String>,
+    /// Working directory inside the guest
+    #[arg(short, long)]
+    workdir: Option<String>,
+    /// Run in the foreground with the guest console on this terminal, without microvmd
+    #[arg(short, long)]
+    interactive: bool,
+    /// Command to run in the guest, after `--`
+    #[arg(last = true, required = true)]
+    command: Vec<String>,
+}
+
+fn main() -> ExitCode {
+    match run_cli() {
+        Ok(code) => code,
+        Err(err) => {
+            eprintln!("mvm: {err:#}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run_cli() -> Result<ExitCode> {
+    let cli = Cli::parse();
+    let paths = Paths::from_env().map_err(anyhow::Error::msg)?;
+    match cli.command {
+        Cmd::Run(args) => return run(&paths, args),
+        Cmd::Ps => ps(&paths)?,
+        Cmd::Stop { name, force } => {
+            request(
+                &paths,
+                &Request::Stop {
+                    name: name.clone(),
+                    force,
+                },
+            )?;
+            println!("stopping {name}");
+        }
+        Cmd::Rm { name } => {
+            request(&paths, &Request::Remove { name: name.clone() })?;
+            println!("removed {name}");
+        }
+        Cmd::Logs { name, follow } => logs(&paths, &name, follow)?,
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn run(paths: &Paths, args: RunArgs) -> Result<ExitCode> {
+    let rootfs = fs::canonicalize(&args.rootfs)
+        .with_context(|| format!("rootfs {}", args.rootfs.display()))?;
+    let mut env = args.env;
+    if !env.iter().any(|e| e.starts_with("PATH=")) {
+        env.push(DEFAULT_PATH.to_string());
+    }
+    if args.interactive
+        && !env.iter().any(|e| e.starts_with("TERM="))
+        && let Ok(term) = std::env::var("TERM")
+    {
+        env.push(format!("TERM={term}"));
+    }
+    let (exec, rest) = args
+        .command
+        .split_first()
+        .context("a command is required")?;
+    let spec = VmSpec {
+        name: args.name,
+        rootfs,
+        cpus: args.cpus,
+        memory_mib: args.memory,
+        exec: exec.clone(),
+        args: rest.to_vec(),
+        env,
+        workdir: args.workdir,
+        ports: args.ports,
+        console_log: None,
+    };
+    spec.validate().map_err(anyhow::Error::msg)?;
+    if args.interactive {
+        return run_interactive(paths, &spec);
+    }
+    match request(paths, &Request::Run { spec })? {
+        Response::Vm { vm } => {
+            let pid = vm.pid.map_or_else(|| "?".to_string(), |p| p.to_string());
+            println!("{} started (pid {pid})", vm.name);
+        }
+        other => bail!("unexpected response from microvmd: {other:?}"),
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// Runs the shim in the foreground so the guest console uses this terminal.
+fn run_interactive(paths: &Paths, spec: &VmSpec) -> Result<ExitCode> {
+    let dir = paths.root().join("interactive");
+    fs::create_dir_all(&dir)?;
+    fs::set_permissions(paths.root(), Permissions::from_mode(0o700))?;
+    fs::set_permissions(&dir, Permissions::from_mode(0o700))?;
+    let spec_path = dir.join(format!("{}-{}.json", spec.name, std::process::id()));
+    fs::write(&spec_path, serde_json::to_vec_pretty(spec)?)?;
+    let status = Command::new(shim_path()?)
+        .arg("--spec")
+        .arg(&spec_path)
+        .env(
+            "DYLD_FALLBACK_LIBRARY_PATH",
+            microvm_types::shim_library_fallback_path(),
+        )
+        .status();
+    let _ = fs::remove_file(&spec_path);
+    let status = status.context("starting microvm-shim")?;
+    Ok(ExitCode::from(
+        status.code().unwrap_or(1).clamp(0, 255) as u8
+    ))
+}
+
+fn shim_path() -> Result<PathBuf> {
+    if let Some(path) = std::env::var_os("MICROVM_SHIM") {
+        return Ok(path.into());
+    }
+    Ok(std::env::current_exe()?.with_file_name("microvm-shim"))
+}
+
+fn request(paths: &Paths, req: &Request) -> Result<Response> {
+    let socket = paths.socket();
+    let stream = UnixStream::connect(&socket).with_context(|| {
+        format!(
+            "cannot reach microvmd at {} (is it running?)",
+            socket.display()
+        )
+    })?;
+    let mut writer = &stream;
+    serde_json::to_writer(&mut writer, req)?;
+    writer.write_all(b"\n")?;
+    let mut line = String::new();
+    BufReader::new(&stream).read_line(&mut line)?;
+    if line.is_empty() {
+        bail!("microvmd closed the connection without answering");
+    }
+    match serde_json::from_str(&line).context("parsing microvmd response")? {
+        Response::Error { message } => bail!(message),
+        response => Ok(response),
+    }
+}
+
+fn ps(paths: &Paths) -> Result<()> {
+    let Response::Vms { vms } = request(paths, &Request::List)? else {
+        bail!("unexpected response from microvmd");
+    };
+    println!(
+        "{:<20} {:<16} {:>7} {:>4} {:>7}  {:<20} COMMAND",
+        "NAME", "STATE", "PID", "CPUS", "MEMORY", "PORTS"
+    );
+    for vm in vms {
+        let state = vm.state.to_string();
+        let pid = vm.pid.map_or_else(|| "-".to_string(), |p| p.to_string());
+        let ports = if vm.ports.is_empty() {
+            "-".to_string()
+        } else {
+            vm.ports.join(",")
+        };
+        println!(
+            "{:<20} {:<16} {:>7} {:>4} {:>6}M  {:<20} {}",
+            vm.name, state, pid, vm.cpus, vm.memory_mib, ports, vm.command
+        );
+    }
+    Ok(())
+}
+
+fn logs(paths: &Paths, name: &str, follow: bool) -> Result<()> {
+    microvm_types::validate_name(name).map_err(anyhow::Error::msg)?;
+    let path = paths.console_log(name);
+    let mut file = File::open(&path)
+        .with_context(|| format!("no console log for {name} at {}", path.display()))?;
+    let mut stdout = io::stdout().lock();
+    io::copy(&mut file, &mut stdout)?;
+    if follow {
+        loop {
+            stdout.flush()?;
+            thread::sleep(Duration::from_millis(250));
+            io::copy(&mut file, &mut stdout)?;
+        }
+    }
+    Ok(())
+}

@@ -1,0 +1,9 @@
+[package]
+name = "krun-ffi"
+description = "Hand-written FFI declarations for the libkrun C API"
+links = "krun"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true

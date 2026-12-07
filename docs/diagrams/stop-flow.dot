@@ -1,0 +1,25 @@
+// What happens on `mvm stop hello`, and why it ends in SIGKILL today.
+digraph stop_flow {
+  rankdir=TB;
+  node [shape=box, style="rounded,filled", fillcolor="#f5f5f5", fontname="Helvetica"];
+  edge [fontname="Helvetica", fontsize=10];
+
+  stop [label="mvm stop hello"];
+  daemon [label="microvmd: state = stopping,\nsend SIGTERM via the VM's monitor task,\nstart 10 s timer"];
+  handler [label="shim SIGTERM handler writes 1\nto libkrun's shutdown eventfd"];
+  gpio [label="libkrun presses virtual\nGPIO power key"];
+  guest [label="guest kernel: no gpio-keys driver,\nno /dev/input", fillcolor="#fdecea"];
+  ignored [label="key press ignored,\nguest keeps running", shape=octagon, fillcolor="#ffcdd2"];
+  timer [label="10 s later, VM still active?", shape=diamond];
+  kill [label="microvmd sends SIGKILL\nstate = exited (signal)"];
+  done [label="VM already exited:\nnothing to do"];
+  force [label="mvm stop --force", fillcolor="#fff8dc"];
+  future [label="future fix: guest agent on vsock\nthat powers off on request", style="rounded,dashed"];
+
+  stop -> daemon -> handler -> gpio -> guest -> ignored;
+  daemon -> timer [style=dashed];
+  timer -> kill [label="yes"];
+  timer -> done [label="no"];
+  force -> kill [label="skips the wait"];
+  future -> guest [style=dotted, label="would replace\nthe power key"];
+}

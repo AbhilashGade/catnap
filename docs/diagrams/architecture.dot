@@ -1,0 +1,47 @@
+// How the pieces fit together on the Mac.
+digraph architecture {
+  rankdir=LR;
+  node [shape=box, style="rounded,filled", fillcolor="#f5f5f5", fontname="Helvetica"];
+  edge [fontname="Helvetica", fontsize=10];
+
+  subgraph cluster_host {
+    label="macOS host (Apple Silicon)"; style=dashed;
+
+    mvm [label="mvm\n(CLI)"];
+    sock [label="~/.microvm/microvmd.sock\nJSON lines", shape=note, fillcolor="#fff8dc"];
+    microvmd [label="microvmd\n(daemon, tracks VMs)"];
+    state [label="~/.microvm/vms/<name>/\nspec.json, console.log, shim.log", shape=folder, fillcolor="#fff8dc"];
+
+    subgraph cluster_shim {
+      label="one microvm-shim process per VM\n(signed with hypervisor entitlement)"; style=filled; fillcolor="#eef4ff";
+      shim [label="microvm-shim"];
+      libkrun [label="libkrun.dylib\n(VMM, Firecracker-derived)"];
+      libkrunfw [label="libkrunfw.dylib\n(bundled Linux 6.12 kernel)"];
+    }
+
+    hvf [label="Hypervisor.framework", fillcolor="#e8f5e9"];
+    rootfs [label="rootfs directory\n~/.microvm/rootfs/alpine\n~/.microvm/rootfs/ubuntu-26.04", shape=folder, fillcolor="#fff8dc"];
+    net [label="host network stack", shape=ellipse];
+  }
+
+  subgraph cluster_guest {
+    label="Linux guest (microVM)"; style=filled; fillcolor="#fdecea";
+    kernel [label="guest kernel"];
+    init [label="init.krun (PID 1)"];
+    workload [label="your command\n(/bin/sh, bash, ...)"];
+  }
+
+  mvm -> sock [label="run / ps / stop / rm"];
+  sock -> microvmd;
+  microvmd -> state [label="writes"];
+  microvmd -> shim [label="spawns, signals,\nwaits for exit"];
+  mvm -> shim [label="run -i\n(foreground, no daemon)", style=dashed];
+  shim -> libkrun [label="krun_* FFI\nthen krun_start_enter"];
+  libkrun -> libkrunfw [label="dlopen"];
+  libkrun -> hvf [label="vCPUs, memory"];
+  hvf -> kernel [label="runs"];
+  kernel -> init -> workload;
+  libkrun -> rootfs [label="virtio-fs\n(guest /)"];
+  libkrun -> net [label="TSI: guest sockets\nbecome host sockets"];
+  libkrun -> state [label="console output"];
+}

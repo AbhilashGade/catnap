@@ -1,0 +1,20 @@
+// What happens on `mvm run --name hello --rootfs ... -- /bin/sh -c ...`.
+digraph run_flow {
+  rankdir=TB;
+  node [shape=box, style="rounded,filled", fillcolor="#f5f5f5", fontname="Helvetica"];
+  edge [fontname="Helvetica", fontsize=10];
+
+  a [label="1. mvm builds a VmSpec\n(name, rootfs, cpus, memory, command, env, ports)\nand validates it"];
+  b [label="2. mvm sends {op: run, spec} over the Unix socket"];
+  c [label="3. microvmd validates again, creates vms/<name>/,\nwrites spec.json, empty console.log"];
+  d [label="4. microvmd spawns microvm-shim --spec spec.json\nwith DYLD_FALLBACK_LIBRARY_PATH=/opt/homebrew/lib\nin its own process group"];
+  e [label="5. shim configures a libkrun context:\nvm_config, root, port_map, exec, console_output,\nshutdown eventfd + SIGTERM handler"];
+  f [label="6. krun_start_enter: the shim process becomes the VM", fillcolor="#eef4ff"];
+  g [label="7. guest kernel boots, init.krun runs your command\n(about 0.1 s to reach the workload)", fillcolor="#fdecea"];
+  h [label="8. command exits; shim exits with the same code"];
+  i [label="9. microvmd monitor task reaps the shim,\nstate becomes exited (code)"];
+  r [label="microvmd replies {status: vm, ...}\nmvm prints 'hello started (pid N)'", shape=note, fillcolor="#fff8dc"];
+
+  a -> b -> c -> d -> e -> f -> g -> h -> i;
+  d -> r [style=dashed, label="immediately"];
+}

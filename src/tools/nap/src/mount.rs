@@ -63,6 +63,25 @@ fn slot(target: &str) -> Result<String> {
     Ok(s)
 }
 
+/// Staging entries for a target are `<slot>.<nanos>`. Each mount gets a fresh name
+/// because the guest's virtio-fs cache can resolve a reused name to the deleted
+/// directory of the previous mount. `slot` never contains '.', so prefixes don't collide.
+fn entries(staging: &Path, slot: &str) -> Result<Vec<PathBuf>> {
+    let prefix = format!("{slot}.");
+    let mut out = Vec::new();
+    for entry in fs::read_dir(staging)? {
+        let entry = entry?;
+        if entry
+            .file_name()
+            .to_str()
+            .is_some_and(|n| n.starts_with(&prefix))
+        {
+            out.push(entry.path());
+        }
+    }
+    Ok(out)
+}
+
 fn agent(paths: &Paths, name: &str, req: serde_json::Value) -> Result<()> {
     catnap_types::validate_name(name).map_err(anyhow::Error::msg)?;
     let socket = paths.vm_dir(name).join("agent.sock");
@@ -128,20 +147,28 @@ pub fn mount(paths: &Paths, args: MountArgs) -> Result<()> {
         .with_context(|| format!("{} has no staging directory (restart it once)", args.name))?;
     let source = fs::canonicalize(&args.source)
         .with_context(|| format!("source {}", args.source.display()))?;
+    let mut cloned = None;
     let rel = if let Ok(inside) = source.strip_prefix(&staging) {
         inside.to_string_lossy().into_owned()
     } else {
         let s = slot(&args.target)?;
-        let dst = staging.join(&s);
-        if dst.exists() {
+        if !entries(&staging, &s)?.is_empty() {
             bail!("{} is already mounted in {}", args.target, args.name);
         }
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_nanos();
+        let name = format!("{s}.{nanos}");
+        let dst = staging.join(&name);
         clone_tree(&source, &dst)?;
-        s
+        cloned = Some(dst);
+        name
     };
     let req = serde_json::json!({"op": "mount", "source": rel, "target": args.target, "read_only": args.read_only});
     if let Err(err) = agent(paths, &args.name, req) {
-        let _ = fs::remove_dir_all(staging.join(slot(&args.target)?));
+        if let Some(dst) = cloned {
+            let _ = fs::remove_dir_all(dst);
+        }
         return Err(err);
     }
     Ok(())
@@ -158,9 +185,11 @@ pub fn unmount(paths: &Paths, args: UnmountArgs) -> Result<()> {
         &args.name,
         serde_json::json!({"op": "unmount", "target": args.target}),
     )?;
-    let clone = paths.vm_dir(&args.name).join("mnt").join(s);
-    if clone.exists() {
-        fs::remove_dir_all(&clone).with_context(|| format!("removing {}", clone.display()))?;
+    let staging = paths.vm_dir(&args.name).join("mnt");
+    if staging.is_dir() {
+        for clone in entries(&staging, &s)? {
+            fs::remove_dir_all(&clone).with_context(|| format!("removing {}", clone.display()))?;
+        }
     }
     Ok(())
 }

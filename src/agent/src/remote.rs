@@ -1,24 +1,44 @@
-//! Live remote mounts (S3, WebDAV, SFTP, ...) through one `rclone rcd` per VM.
+//! Live remote mounts (S3, WebDAV, SFTP, ...) through `rclone rcd`.
 //!
-//! The rclone binary comes from the read-only `catnap-tools` share. The daemon
-//! starts on the first remote mount and listens on guest 127.0.0.1 only, so its
-//! API needs no auth. Credentials arrive in the request's `env` and are passed to
-//! the daemon's environment; they are never written to disk.
+//! The rclone binary comes from the read-only `catnap-tools` share. One daemon
+//! runs per distinct set of credentials (the request's `env`), so a mount never
+//! sees another mount's credentials or reuses a daemon started with stale ones.
+//! Each daemon serves its API on its own Unix socket in a guest-only tmpfs. It
+//! must not use TCP: TSI turns guest TCP listeners into host sockets, which would
+//! expose the unauthenticated API to every process on the host. Credentials are
+//! passed in the daemon's environment and never written to disk.
 
+use std::collections::HashMap;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 use std::io::{self, ErrorKind, Read, Write};
-use std::net::TcpStream;
+use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{LazyLock, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 const TOOLS_DIR: &str = "/run/catnap-tools";
 const RCLONE: &str = "/run/catnap-tools/rclone";
-const ADDR: &str = "127.0.0.1:5572";
+/// tmpfs mounted by the agent (mode 0700), so the sockets stay inside the guest.
+const RC_DIR: &str = "/run/catnap-rc";
 const PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 
-static RCD: Mutex<Option<Child>> = Mutex::new(None);
+struct Daemon {
+    child: Child,
+    sock: String,
+}
+
+#[derive(Default)]
+struct State {
+    /// Keyed by a hash of the sorted credential environment.
+    daemons: HashMap<u64, Daemon>,
+    /// Guest mount point -> key of the daemon that mounted it.
+    mounts: HashMap<String, u64>,
+}
+
+static STATE: LazyLock<Mutex<State>> = LazyLock::new(Mutex::default);
 
 /// Mounts the guest-tools share. Fails harmlessly when the shim added none.
 pub fn mount_tools() {
@@ -35,16 +55,15 @@ pub fn mount_tools() {
     }
 }
 
-fn post(path: &str, body: &str) -> io::Result<String> {
-    let mut stream = TcpStream::connect(ADDR)?;
+fn post(sock: &str, path: &str, body: &str) -> io::Result<String> {
+    let mut stream = UnixStream::connect(sock)?;
     stream.set_read_timeout(Some(Duration::from_secs(15)))?;
     write!(
         stream,
-        "POST {path} HTTP/1.0\r\nHost: {ADDR}\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+        "POST {path} HTTP/1.0\r\nHost: localhost\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
         body.len()
     )?;
-    // Read headers, then exactly Content-Length bytes: over TSI the server's
-    // close may not reach us promptly, so waiting for EOF can hang.
+    // Read headers, then exactly Content-Length bytes instead of waiting for EOF.
     let mut buf = Vec::new();
     let mut chunk = [0u8; 4096];
     let header_end = loop {
@@ -85,12 +104,46 @@ fn post(path: &str, body: &str) -> io::Result<String> {
     Ok(body)
 }
 
-fn ensure_rcd(env: &[String]) -> io::Result<()> {
-    let mut rcd = RCD.lock().unwrap_or_else(PoisonError::into_inner);
-    if let Some(child) = rcd.as_mut()
-        && child.try_wait()?.is_none()
-    {
-        return Ok(());
+/// Mounts a private tmpfs at RC_DIR once.
+fn prepare_rc_dir() -> io::Result<()> {
+    std::fs::create_dir_all(RC_DIR)?;
+    let mounted = std::fs::read_to_string("/proc/mounts")?
+        .lines()
+        .any(|l| l.split_whitespace().nth(1) == Some(RC_DIR));
+    if !mounted {
+        // SAFETY: static C strings that outlive the call.
+        let ret = unsafe {
+            libc::mount(
+                c"tmpfs".as_ptr(),
+                c"/run/catnap-rc".as_ptr(),
+                c"tmpfs".as_ptr(),
+                libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC,
+                c"mode=0700".as_ptr().cast(),
+            )
+        };
+        if ret < 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+fn env_key(env: &[String]) -> u64 {
+    let mut sorted: Vec<&String> = env.iter().collect();
+    sorted.sort();
+    let mut h = DefaultHasher::new();
+    sorted.hash(&mut h);
+    h.finish()
+}
+
+/// Returns the socket of a running daemon for `env`, starting one if needed.
+fn ensure_rcd(state: &mut State, env: &[String]) -> io::Result<u64> {
+    let key = env_key(env);
+    if let Some(d) = state.daemons.get_mut(&key) {
+        if d.child.try_wait()?.is_none() {
+            return Ok(key);
+        }
+        state.daemons.remove(&key);
     }
     if !Path::new(RCLONE).exists() {
         return Err(io::Error::new(
@@ -98,9 +151,20 @@ fn ensure_rcd(env: &[String]) -> io::Result<()> {
             "rclone is not available in this VM: run `make rclone` on the host and restart the VM",
         ));
     }
+    prepare_rc_dir()?;
+    let sock = format!("{RC_DIR}/rc-{key:016x}.sock");
+    match std::fs::remove_file(&sock) {
+        Ok(()) => {}
+        Err(err) if err.kind() == ErrorKind::NotFound => {}
+        Err(err) => return Err(err),
+    }
+    let log = std::fs::File::create(format!("/tmp/catnap-rcd-{key:016x}.log"))?;
     let mut cmd = Command::new(RCLONE);
-    let log = std::fs::File::create("/tmp/catnap-rcd.log")?;
-    cmd.args(["rcd", "--rc-no-auth", "--rc-addr", ADDR])
+    cmd.args(["rcd", "--rc-no-auth", "--rc-addr"])
+        .arg(format!("unix://{sock}"))
+        // Separate VFS caches, so daemons never share cached files.
+        .arg("--cache-dir")
+        .arg(format!("/root/.cache/catnap-rclone/{key:016x}"))
         .env_clear()
         .env("PATH", PATH)
         .env("HOME", "/root")
@@ -109,8 +173,8 @@ fn ensure_rcd(env: &[String]) -> io::Result<()> {
         .stdout(log.try_clone()?)
         .stderr(log);
     for entry in env {
-        if let Some((key, value)) = entry.split_once('=') {
-            cmd.env(key, value);
+        if let Some((k, v)) = entry.split_once('=') {
+            cmd.env(k, v);
         }
     }
     // SAFETY: only async-signal-safe calls run between fork and exec. Go's
@@ -131,13 +195,24 @@ fn ensure_rcd(env: &[String]) -> io::Result<()> {
             Ok(())
         });
     }
-    *rcd = Some(cmd.spawn()?);
+    let child = cmd.spawn()?;
+    state.daemons.insert(
+        key,
+        Daemon {
+            child,
+            sock: sock.clone(),
+        },
+    );
     let start = Instant::now();
     while start.elapsed() < Duration::from_secs(10) {
-        if post("/rc/noop", "{}").is_ok() {
-            return Ok(());
+        if post(&sock, "/rc/noop", "{}").is_ok() {
+            return Ok(key);
         }
         std::thread::sleep(Duration::from_millis(5));
+    }
+    if let Some(mut d) = state.daemons.remove(&key) {
+        let _ = d.child.kill();
+        let _ = d.child.wait();
     }
     Err(io::Error::new(
         ErrorKind::TimedOut,
@@ -152,18 +227,38 @@ pub fn mount(remote: &str, target: &str, read_only: bool, env: &[String]) -> io:
             "target must be absolute",
         ));
     }
+    let mut state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
+    if state.mounts.contains_key(target) {
+        return Err(io::Error::new(
+            ErrorKind::AlreadyExists,
+            format!("{target} already has a remote mount"),
+        ));
+    }
     std::fs::create_dir_all(target)?;
-    ensure_rcd(env)?;
+    let key = ensure_rcd(&mut state, env)?;
     let body = serde_json::json!({
         "fs": remote,
         "mountPoint": target,
         "vfsOpt": {"CacheMode": "writes", "WriteBack": "0s", "DirCacheTime": "0s", "ReadOnly": read_only},
         "mountOpt": {"AttrTimeout": "0s"},
     });
-    post("/mount/mount", &body.to_string()).map(drop)
+    post(&state.daemons[&key].sock, "/mount/mount", &body.to_string())?;
+    state.mounts.insert(target.to_string(), key);
+    Ok(())
 }
 
 pub fn unmount(target: &str) -> io::Result<()> {
+    let mut state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
+    let key = *state.mounts.get(target).ok_or_else(|| {
+        io::Error::new(ErrorKind::NotFound, format!("{target} has no remote mount"))
+    })?;
+    let sock = state
+        .daemons
+        .get(&key)
+        .map(|d| d.sock.clone())
+        .ok_or_else(|| io::Error::other("the rclone daemon for this mount has exited"))?;
     let body = serde_json::json!({ "mountPoint": target });
-    post("/mount/unmount", &body.to_string()).map(drop)
+    post(&sock, "/mount/unmount", &body.to_string())?;
+    state.mounts.remove(target);
+    Ok(())
 }

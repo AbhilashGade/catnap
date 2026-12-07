@@ -10,5 +10,6 @@ publish.workspace = true
 [dependencies]
 anyhow.workspace = true
 clap.workspace = true
+libc.workspace = true
 microvm-types.workspace = true
 serde_json.workspace = true

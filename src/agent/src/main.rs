@@ -4,6 +4,7 @@
 //! workload from `spec.json`, runs it in its own process group, and exits with
 //! its exit code, which ends the VM. A `{"op":"shutdown"}` line on vsock port
 //! 1024 sends SIGTERM to the workload, then SIGKILL after a grace period.
+//! `{"op":"exec",...}` runs another command and streams its I/O (see exec.rs).
 
 use std::ffi::CString;
 use std::fs::{self, File};
@@ -16,6 +17,8 @@ use std::thread;
 use std::time::Duration;
 
 use serde::Deserialize;
+
+mod exec;
 
 const SHARE_TAG: &str = "microvm";
 const SHARE_DIR: &str = "/run/microvm";
@@ -38,6 +41,7 @@ struct Spec {
 #[serde(tag = "op", rename_all = "snake_case")]
 enum Request {
     Shutdown,
+    Exec(exec::ExecRequest),
 }
 
 /// Process group id of the workload, or 0 before it starts.
@@ -100,6 +104,7 @@ fn run() -> Result<i32, (i32, String)> {
         (code, format!("starting {}: {e}", spec.exec))
     })?;
     WORKLOAD_PGID.store(child.id() as i32, Ordering::SeqCst);
+    exec::mount_devpts();
     thread::spawn(move || serve(listener));
 
     let status = child
@@ -181,14 +186,22 @@ fn serve(listener: OwnedFd) {
 
 fn handle(conn: File) {
     let Ok(reader) = conn.try_clone() else { return };
+    let mut reader = BufReader::new(reader);
     let mut writer = conn;
-    for line in BufReader::new(reader).lines() {
-        let Ok(line) = line else { return };
+    let mut line = String::new();
+    loop {
+        line.clear();
+        match reader.read_line(&mut line) {
+            Ok(0) | Err(_) => return,
+            Ok(_) => {}
+        }
         let reply = match serde_json::from_str::<Request>(&line) {
             Ok(Request::Shutdown) => {
                 thread::spawn(shutdown_workload);
                 r#"{"status":"ok"}"#.to_string()
             }
+            // The rest of the connection belongs to the exec session.
+            Ok(Request::Exec(req)) => return exec::session(req, reader, writer),
             Err(err) => {
                 serde_json::json!({ "status": "error", "message": err.to_string() }).to_string()
             }

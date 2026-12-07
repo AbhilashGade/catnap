@@ -13,6 +13,8 @@ use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand};
 use microvm_types::{Paths, Request, Response, VmSpec};
 
+mod exec;
+
 const DEFAULT_PATH: &str = "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 
 #[derive(Parser)]
@@ -42,6 +44,8 @@ enum Cmd {
         #[arg(short, long)]
         follow: bool,
     },
+    /// Run a command in a running microVM (-it for an interactive shell)
+    Exec(exec::ExecArgs),
 }
 
 #[derive(Args)]
@@ -105,6 +109,7 @@ fn run_cli() -> Result<ExitCode> {
             println!("removed {name}");
         }
         Cmd::Logs { name, follow } => logs(&paths, &name, follow)?,
+        Cmd::Exec(args) => return exec::exec(&paths, args),
     }
     Ok(ExitCode::SUCCESS)
 }

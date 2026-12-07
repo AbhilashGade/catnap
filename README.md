@@ -11,6 +11,7 @@ The layout follows Kata Containers (`src/libs`, `src/runtime-rs/crates`, `src/to
 | `src/runtime-rs/crates/hypervisor` | `Hypervisor` trait and backends. `libkrun` (macOS, Linux) is the only one so far; Windows has none yet |
 | `src/runtime-rs/crates/shim` | `microvm-shim`: one process per VM, which becomes the VM |
 | `src/runtime-rs/crates/service` | `microvmd`: daemon listening on `~/.microvm/microvmd.sock` |
+| `src/agent` | `microvm-agent`: static Linux binary in the guest that runs the workload and handles stop and `exec` requests over vsock |
 | `src/tools/mvm` | `mvm`: the CLI |
 | `src/tools/osbuilder` | Builds a rootfs from the Alpine minirootfs |
 
@@ -34,6 +35,8 @@ mvm=target/release/mvm
 $mvm run --name hello --rootfs ~/.microvm/rootfs/alpine -- /bin/sh -c 'uname -a; sleep 600'
 $mvm ps
 $mvm logs hello
+$mvm exec hello -- uname -a       # run a command in the running VM
+$mvm exec -it hello -- /bin/sh    # interactive shell in the running VM
 $mvm stop hello                  # orderly shutdown; --force kills it
 $mvm rm hello
 

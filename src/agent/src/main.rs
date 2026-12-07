@@ -42,6 +42,111 @@ struct Spec {
 enum Request {
     Shutdown,
     Exec(exec::ExecRequest),
+    /// Bind-mounts `source` (relative to the staging share) at `target`.
+    Mount {
+        source: String,
+        target: String,
+        #[serde(default)]
+        read_only: bool,
+    },
+    /// Detaches whatever is mounted at `target`.
+    Unmount {
+        target: String,
+    },
+}
+
+/// Host staging directory, shared at boot so folders can be mounted into a running VM.
+const STAGING_TAG: &str = "catnap-mnt";
+const STAGING_DIR: &str = "/run/catnap-mnt";
+
+fn c_path(s: &str) -> io::Result<CString> {
+    CString::new(s).map_err(|_| io::Error::new(ErrorKind::InvalidInput, "path contains NUL"))
+}
+
+fn check_ret(ret: i32) -> io::Result<()> {
+    if ret < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+fn mount_staging() {
+    let _ = fs::create_dir_all(STAGING_DIR);
+    // SAFETY: static C strings. Fails harmlessly when the shim added no staging share.
+    unsafe {
+        libc::mount(
+            c"catnap-mnt".as_ptr(),
+            c"/run/catnap-mnt".as_ptr(),
+            c"virtiofs".as_ptr(),
+            0,
+            std::ptr::null(),
+        );
+    }
+    let _ = STAGING_TAG;
+}
+
+fn bind_mount(source: &str, target: &str, read_only: bool) -> io::Result<()> {
+    let rel = std::path::Path::new(source);
+    if source.is_empty()
+        || rel.is_absolute()
+        || rel
+            .components()
+            .any(|c| !matches!(c, std::path::Component::Normal(_)))
+    {
+        return Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            "source must be a plain relative path inside the staging share",
+        ));
+    }
+    if !target.starts_with('/') {
+        return Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            "target must be absolute",
+        ));
+    }
+    fs::create_dir_all(target)?;
+    let src = c_path(&format!("{STAGING_DIR}/{source}"))?;
+    let dst = c_path(target)?;
+    // SAFETY: valid C strings that outlive the calls; fstype and data may be NULL for binds.
+    unsafe {
+        check_ret(libc::mount(
+            src.as_ptr(),
+            dst.as_ptr(),
+            std::ptr::null(),
+            libc::MS_BIND,
+            std::ptr::null(),
+        ))?;
+        if read_only {
+            let flags = libc::MS_BIND | libc::MS_REMOUNT | libc::MS_RDONLY;
+            if let Err(err) = check_ret(libc::mount(
+                std::ptr::null(),
+                dst.as_ptr(),
+                std::ptr::null(),
+                flags,
+                std::ptr::null(),
+            )) {
+                libc::umount2(dst.as_ptr(), libc::MNT_DETACH);
+                return Err(err);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn unmount(target: &str) -> io::Result<()> {
+    let dst = c_path(target)?;
+    // SAFETY: valid C string. MNT_DETACH returns at once even if files are still open.
+    check_ret(unsafe { libc::umount2(dst.as_ptr(), libc::MNT_DETACH) })
+}
+
+fn reply(result: io::Result<()>) -> String {
+    match result {
+        Ok(()) => r#"{"status":"ok"}"#.to_string(),
+        Err(err) => {
+            serde_json::json!({ "status": "error", "message": err.to_string() }).to_string()
+        }
+    }
 }
 
 /// Process group id of the workload, or 0 before it starts.
@@ -105,6 +210,7 @@ fn run() -> Result<i32, (i32, String)> {
     })?;
     WORKLOAD_PGID.store(child.id() as i32, Ordering::SeqCst);
     exec::mount_devpts();
+    mount_staging();
     thread::spawn(move || serve(listener));
 
     let status = child
@@ -202,6 +308,12 @@ fn handle(conn: File) {
             }
             // The rest of the connection belongs to the exec session.
             Ok(Request::Exec(req)) => return exec::session(req, reader, writer),
+            Ok(Request::Mount {
+                source,
+                target,
+                read_only,
+            }) => reply(bind_mount(&source, &target, read_only)),
+            Ok(Request::Unmount { target }) => reply(unmount(&target)),
             Err(err) => {
                 serde_json::json!({ "status": "error", "message": err.to_string() }).to_string()
             }

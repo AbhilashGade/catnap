@@ -14,6 +14,7 @@ use catnap_types::{Paths, Request, Response, VmSpec};
 use clap::{Args, Parser, Subcommand};
 
 mod exec;
+mod mount;
 
 const DEFAULT_PATH: &str = "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 
@@ -46,6 +47,10 @@ enum Cmd {
     },
     /// Run a command in a running microVM (-it for an interactive shell)
     Exec(exec::ExecArgs),
+    /// Attach a host folder to a running microVM
+    Mount(mount::MountArgs),
+    /// Detach a folder attached with `nap mount`
+    Unmount(mount::UnmountArgs),
 }
 
 #[derive(Args)]
@@ -110,6 +115,8 @@ fn run_cli() -> Result<ExitCode> {
         }
         Cmd::Logs { name, follow } => logs(&paths, &name, follow)?,
         Cmd::Exec(args) => return exec::exec(&paths, args),
+        Cmd::Mount(args) => mount::mount(&paths, args)?,
+        Cmd::Unmount(args) => mount::unmount(&paths, args)?,
     }
     Ok(ExitCode::SUCCESS)
 }

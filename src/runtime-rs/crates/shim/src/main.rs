@@ -24,6 +24,7 @@ use hypervisor::{GuestFile, Share, VmConfig, VsockListener};
 const AGENT_GUEST_PATH: &str = "catnap-agent";
 const AGENT_PORT: u32 = 1024;
 const SHARE_TAG: &str = "catnap";
+const STAGING_TAG: &str = "catnap-mnt";
 
 #[derive(Parser)]
 #[command(about = "Boots one microVM; the process becomes the VM")]
@@ -76,6 +77,11 @@ fn main() -> Result<()> {
         }
     }
 
+    // Staging directory for hot mounts: shared read-write at boot, because libkrun
+    // can't add virtio-fs devices to a running VM. The agent bind-mounts from it.
+    let staging = spec_dir.join("mnt");
+    std::fs::create_dir_all(&staging).with_context(|| format!("creating {}", staging.display()))?;
+
     // The agent applies the command, environment and working directory from spec.json.
     let config = VmConfig {
         cpus: spec.cpus,
@@ -86,11 +92,18 @@ fn main() -> Result<()> {
             data: agent,
             mode: 0o100755,
         }],
-        shares: vec![Share {
-            tag: SHARE_TAG.to_string(),
-            host_dir: spec_dir,
-            read_only: true,
-        }],
+        shares: vec![
+            Share {
+                tag: SHARE_TAG.to_string(),
+                host_dir: spec_dir,
+                read_only: true,
+            },
+            Share {
+                tag: STAGING_TAG.to_string(),
+                host_dir: staging,
+                read_only: false,
+            },
+        ],
         vsock_listeners: vec![VsockListener {
             port: AGENT_PORT,
             host_socket: agent_socket,

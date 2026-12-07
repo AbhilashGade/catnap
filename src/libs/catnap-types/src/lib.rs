@@ -203,6 +203,16 @@ impl Paths {
     pub fn console_log(&self, name: &str) -> PathBuf {
         self.vm_dir(name).join("console.log")
     }
+
+    /// Per-VM roots, kept outside `vms/` because each `vms/<name>/` is shared into its guest.
+    pub fn roots_dir(&self) -> PathBuf {
+        self.root.join("roots")
+    }
+
+    /// The VM's private copy-on-write clone of its base rootfs.
+    pub fn vm_root(&self, name: &str) -> PathBuf {
+        self.roots_dir().join(name)
+    }
 }
 
 /// Value for `DYLD_FALLBACK_LIBRARY_PATH` when spawning the shim.

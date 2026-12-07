@@ -85,10 +85,12 @@ async fn main() -> Result<()> {
     let listener = bind_socket(&socket).await?;
     info!(socket = %socket.display(), shim = %shim.display(), "napd listening");
 
+    let vms = load_vms(&paths);
+    info!(count = vms.len(), "loaded microVMs from disk");
     let daemon = Arc::new(Daemon {
         paths,
         shim,
-        vms: Mutex::new(HashMap::new()),
+        vms: Mutex::new(vms),
     });
     let mut sigterm = signal(SignalKind::terminate())?;
     let mut sigint = signal(SignalKind::interrupt())?;
@@ -133,6 +135,92 @@ async fn bind_socket(path: &Path) -> Result<UnixListener> {
         UnixListener::bind(path).with_context(|| format!("binding {}", path.display()))?;
     fs::set_permissions(path, Permissions::from_mode(0o600))?;
     Ok(listener)
+}
+
+/// Records a VM's state in `vms/<name>/state.json` (written to a temp file, then renamed).
+fn persist_state(paths: &Paths, name: &str, state: VmState) {
+    let dir = paths.vm_dir(name);
+    let tmp = dir.join("state.json.tmp");
+    let result = serde_json::to_vec(&state)
+        .map_err(anyhow::Error::from)
+        .and_then(|bytes| fs::write(&tmp, bytes).map_err(Into::into))
+        .and_then(|()| fs::rename(&tmp, dir.join("state.json")).map_err(Into::into));
+    if let Err(err) = result {
+        warn!(%name, "saving state failed: {err:#}");
+    }
+}
+
+/// Rebuilds the VM table from `vms/*/spec.json` and `state.json`. VMs that were
+/// active when the previous napd stopped are recorded as killed: their shims
+/// can't be reattached.
+fn load_vms(paths: &Paths) -> HashMap<String, Vm> {
+    let mut vms = HashMap::new();
+    let Ok(entries) = fs::read_dir(paths.vms_dir()) else {
+        return vms;
+    };
+    for entry in entries.flatten() {
+        let dir = entry.path();
+        let Ok(raw) = fs::read(dir.join("spec.json")) else {
+            continue;
+        };
+        let Ok(spec) = serde_json::from_slice::<VmSpec>(&raw) else {
+            warn!(dir = %dir.display(), "skipping unreadable spec.json");
+            continue;
+        };
+        if catnap_types::validate_name(&spec.name).is_err()
+            || entry.file_name().to_str() != Some(spec.name.as_str())
+        {
+            continue;
+        }
+        let state = fs::read(dir.join("state.json"))
+            .ok()
+            .and_then(|raw| serde_json::from_slice::<VmState>(&raw).ok())
+            .filter(|state| !state.is_active())
+            .unwrap_or(VmState::Exited { code: None });
+        let name = spec.name.clone();
+        persist_state(paths, &name, state);
+        vms.insert(
+            name,
+            Vm {
+                spec,
+                state,
+                pid: None,
+                signals: mpsc::unbounded_channel().0,
+            },
+        );
+    }
+    vms
+}
+
+/// Clones a directory tree. On APFS this is copy-on-write: one syscall, no data copied.
+#[cfg(target_os = "macos")]
+fn clone_tree(src: &Path, dst: &Path) -> Result<()> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let s = CString::new(src.as_os_str().as_bytes())?;
+    let d = CString::new(dst.as_os_str().as_bytes())?;
+    // SAFETY: both are valid C strings that outlive the call.
+    if unsafe { libc::clonefile(s.as_ptr(), d.as_ptr(), 0) } < 0 {
+        return Err(std::io::Error::last_os_error())
+            .with_context(|| format!("cloning {} to {}", src.display(), dst.display()));
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn clone_tree(src: &Path, dst: &Path) -> Result<()> {
+    let status = std::process::Command::new("cp")
+        .args(["-a", "--reflink=auto"])
+        .arg(src)
+        .arg(dst)
+        .status()?;
+    anyhow::ensure!(
+        status.success(),
+        "cp {} {} failed",
+        src.display(),
+        dst.display()
+    );
+    Ok(())
 }
 
 /// Asks the guest agent (vsock port 1024, exposed as `agent.sock`) to stop the workload.
@@ -190,6 +278,13 @@ impl Daemon {
         }
         let dir = self.paths.vm_dir(&spec.name);
         create_private_dir(&dir)?;
+        create_private_dir(&self.paths.roots_dir())?;
+        let root = self.paths.vm_root(&spec.name);
+        if !root.exists() {
+            clone_tree(&spec.rootfs, &root)?;
+            info!(name = %spec.name, base = %spec.rootfs.display(), "cloned rootfs");
+        }
+        spec.rootfs = root;
         let console_log = self.paths.console_log(&spec.name);
         File::create(&console_log)
             .with_context(|| format!("creating {}", console_log.display()))?;
@@ -224,6 +319,7 @@ impl Daemon {
         };
         let info = vm.info();
         vms.insert(name.clone(), vm);
+        persist_state(&self.paths, &name, VmState::Running);
         drop(vms);
 
         let daemon = Arc::clone(self);
@@ -253,6 +349,7 @@ impl Daemon {
             {
                 vm.state = VmState::Exited { code };
                 vm.pid = None;
+                persist_state(&daemon.paths, &name, vm.state);
             }
         });
         Ok(info)
@@ -318,6 +415,10 @@ impl Daemon {
             bail!("microVM {name} is running; stop it first");
         }
         let known = vms.remove(name).is_some();
+        let root = self.paths.vm_root(name);
+        if root.exists() {
+            fs::remove_dir_all(&root).with_context(|| format!("removing {}", root.display()))?;
+        }
         let dir = self.paths.vm_dir(name);
         if dir.exists() {
             fs::remove_dir_all(&dir).with_context(|| format!("removing {}", dir.display()))?;

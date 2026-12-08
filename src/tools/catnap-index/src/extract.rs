@@ -7,10 +7,16 @@
 use std::fs;
 use std::path::Path;
 
+#[path = "document.rs"]
+mod document;
+#[path = "media.rs"]
+mod media;
+
 use anyhow::{Context, Result};
 use calamine::{Data, DataType, Reader};
 
 const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
+const DEFAULT_MAX_MEDIA_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 const MAX_TEXT_BYTES: usize = 256 * 1024 * 1024;
 const BINARY_SNIFF_BYTES: usize = 8 * 1024;
 
@@ -19,6 +25,10 @@ pub enum Kind {
     Spreadsheet,
     Delimited,
     Text,
+    Pdf,
+    Docx,
+    Image,
+    Media,
     NameOnly,
 }
 
@@ -48,13 +58,47 @@ pub struct Extracted {
 /// 8 KiB are represented by their name alone. Spreadsheet and I/O errors are
 /// returned so the watcher can retain an older good version when one exists.
 pub fn extract(rel: &str, path: &Path, size: u64) -> Result<Extracted> {
+    let extension = path.extension().and_then(|ext| ext.to_str()).unwrap_or("");
+    if extension_is(extension, &["xlsx", "xlsm", "xlsb", "xls", "ods"]) {
+        return if size <= MAX_FILE_BYTES {
+            spreadsheet(rel, path)
+        } else {
+            Ok(name_only(rel))
+        };
+    }
+
+    if extension_is(
+        extension,
+        &["png", "jpg", "jpeg", "tif", "tiff", "bmp", "gif", "webp"],
+    ) {
+        return if size <= media_max_bytes()? {
+            media::image_ocr(rel, path)
+        } else {
+            Ok(name_only(rel))
+        };
+    }
+    if extension_is(
+        extension,
+        &[
+            "mp4", "mov", "mkv", "webm", "avi", "m4v", "mpg", "mpeg", "m2ts", "mp3", "wav", "m4a",
+            "flac", "ogg", "opus", "aac", "aiff", "aif",
+        ],
+    ) {
+        return if size <= media_max_bytes()? {
+            media::transcribe(rel, path)
+        } else {
+            Ok(name_only(rel))
+        };
+    }
+
     if size > MAX_FILE_BYTES {
         return Ok(name_only(rel));
     }
-
-    let extension = path.extension().and_then(|ext| ext.to_str()).unwrap_or("");
-    if extension_is(extension, &["xlsx", "xlsm", "xlsb", "xls", "ods"]) {
-        return spreadsheet(rel, path);
+    if extension_is(extension, &["pdf"]) {
+        return document::pdf(rel, path);
+    }
+    if extension_is(extension, &["docx"]) {
+        return document::docx(rel, path);
     }
 
     let kind = if extension_is(extension, &["csv", "tsv"]) {
@@ -75,6 +119,18 @@ pub fn extract(rel: &str, path: &Path, size: u64) -> Result<Extracted> {
         text: output.text,
         sheets: Vec::new(),
     })
+}
+
+fn media_max_bytes() -> Result<u64> {
+    match std::env::var("CATNAP_MEDIA_MAX_BYTES") {
+        Ok(value) => value
+            .parse()
+            .context("CATNAP_MEDIA_MAX_BYTES must be a byte count"),
+        Err(std::env::VarError::NotPresent) => Ok(DEFAULT_MAX_MEDIA_BYTES),
+        Err(std::env::VarError::NotUnicode(_)) => {
+            anyhow::bail!("CATNAP_MEDIA_MAX_BYTES must be valid UTF-8")
+        }
+    }
 }
 
 /// Convert a zero-based spreadsheet column to its Excel name.

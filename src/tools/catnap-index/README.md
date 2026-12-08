@@ -1,10 +1,12 @@
 # catnap-index
 
 `catnap-index` keeps a live, line-oriented search index for a directory. It
-searches ordinary text and delimited files as well as cells in Excel and
-OpenDocument workbooks. File names are indexed too.
+searches ordinary text and delimited files, cells in Excel and OpenDocument
+workbooks, PDF pages, DOCX paragraphs, image OCR text, and audio/video
+transcripts. File names are indexed too.
 
-See [the implementation overview](../../../docs/catnap-index.md) and
+See [the implementation overview](../../../docs/catnap-index.md),
+[document and media extraction](../../../docs/media-extraction.md), and
 [the full design](../../../docs/catnap-index-design.md) for the invariants and
 algorithms.
 
@@ -51,9 +53,14 @@ the intended one-vCPU Linux guest and rclone/FUSE benchmark.
 - Hidden files, editor temporary files, lock files, and symlinks are skipped.
 - Saving an existing path replaces its version. Deletes and directory removals
   tombstone old chunks; compaction reclaims posting-list entries later.
-- Content larger than 64 MiB, binary files, and unparseable new spreadsheets are
-  represented by name only when no older good version exists.
-- PDF and DOCX text extraction is not implemented. Binary files are name-only;
-  text-like container files may expose raw syntax, but not reliable document text.
+- Content larger than 64 MiB, unrecognized binary files, and unparseable new
+  documents are represented by name only when no older good version exists.
+  Image/audio/video input has a separate 4 GiB default limit.
+- Scanned PDFs do not automatically run page OCR. DOCX extraction covers the
+  main document, not embedded objects. Video transcription searches the audio
+  transcript, not visual content.
+- OCR requires Tesseract; transcription requires FFmpeg, whisper.cpp, and a
+  local model. Their save-to-search latency is workload-dependent and does not
+  meet the 200 ms target. See the media guide for setup and timeouts.
 - The index is in memory and is rebuilt after restart. Extracted text is capped
   at 256 MiB per file.

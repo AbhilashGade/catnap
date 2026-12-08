@@ -121,7 +121,16 @@ static Linux binary at `target/release/guest-tools/catnap-index`.
 |---|---|
 | XLSX, XLSM, XLSB, XLS, ODS | Yes, with sheet and cell locations |
 | CSV, TSV, text, Markdown | Yes, with row or line locations |
-| PDF, DOCX | Not yet; reliable document-text extraction is not implemented |
+| PDF | Yes, embedded text by page |
+| DOCX | Yes, main-document paragraphs and tables |
+| PNG, JPEG, TIFF, BMP, GIF, WebP | Yes, through local Tesseract OCR |
+| MP4, MOV, MKV, WebM, AVI, MP3, WAV, M4A, FLAC, OGG, AIFF | Yes, audio transcript through FFmpeg + local whisper.cpp |
+
+OCR and transcription need external local tools and are slower than the 200 ms
+file-update target. Transcription requires `CATNAP_WHISPER_MODEL`; scanned PDFs
+do not automatically run page OCR, and video search covers the audio track, not
+visual content. See [document and media extraction](docs/media-extraction.md)
+for setup, supported extensions, environment variables, and resource limits.
 
 The 1,242-file release benchmark on an M3 Max measured these save-to-searchable
 latencies with one scan thread on local APFS:

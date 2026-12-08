@@ -39,8 +39,16 @@ regex after the index read lock is released.
 Spreadsheet extraction writes one non-empty row per line, retaining interior
 empty cells as tabs. Sheet row and column mappings turn a match back into an
 Excel address such as `'Q1 2025'!B2540`. Dates use ISO formatting. CSV and TSV
-files are kept as text, binary files are name-only, and symlinks are not
-followed.
+files are kept as text, unrecognized binary files are name-only, and symlinks
+are not followed.
+
+PDF extraction emits text by page and DOCX extraction emits paragraphs and
+table rows. Images can be converted to text with local Tesseract OCR. Audio and
+video can be converted through FFmpeg and transcribed by a local whisper.cpp
+model; SRT cues become searchable media segments. These extractors run without
+a shell, have bounded output and timeouts, and never send content to a cloud
+API. See `docs/media-extraction.md` for setup and resource limits. OCR and
+transcription do not have the 200 ms update-latency guarantee.
 
 The watcher subscribes before the first scan so changes during startup remain
 queued. Finished writes and renames are handled immediately; unfinished writes

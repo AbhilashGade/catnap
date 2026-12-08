@@ -175,6 +175,19 @@ impl Doc {
             }
             Kind::Delimited => format!("row {line}"),
             Kind::Text => format!("line {line}"),
+            Kind::Pdf => {
+                let sheet_index = self
+                    .sheets
+                    .partition_point(|sheet| sheet.first_line <= line)
+                    .saturating_sub(1);
+                self.sheets.get(sheet_index).map_or_else(
+                    || format!("line {line}"),
+                    |sheet| format!("page {}", sheet.name),
+                )
+            }
+            Kind::Docx => format!("paragraph {line}"),
+            Kind::Image => format!("ocr line {line}"),
+            Kind::Media => format!("segment {line}"),
             Kind::NameOnly => "name".to_owned(),
         }
     }
@@ -1420,6 +1433,45 @@ mod tests {
         let at = text.text.find("needle").unwrap();
         assert_eq!(text.locate(text.line_of(at), at), "line 2");
         assert_eq!(text.locate(0, 0), "name");
+
+        let pdf = Doc::new(
+            "scan.pdf".to_string(),
+            0,
+            None,
+            Extracted {
+                kind: Kind::Pdf,
+                text: "scan.pdf\nneedle".to_string(),
+                sheets: vec![Sheet {
+                    name: "2".to_string(),
+                    first_line: 1,
+                    rows: Vec::new(),
+                    first_col: 0,
+                }],
+            },
+        )
+        .unwrap();
+        let at = pdf.text.find("needle").unwrap();
+        assert_eq!(pdf.locate(pdf.line_of(at), at), "page 2");
+
+        for (kind, expected) in [
+            (Kind::Docx, "paragraph 1"),
+            (Kind::Image, "ocr line 1"),
+            (Kind::Media, "segment 1"),
+        ] {
+            let document = Doc::new(
+                "media-file".to_string(),
+                0,
+                None,
+                Extracted {
+                    kind,
+                    text: "media-file\nneedle".to_string(),
+                    sheets: Vec::new(),
+                },
+            )
+            .unwrap();
+            let at = document.text.find("needle").unwrap();
+            assert_eq!(document.locate(document.line_of(at), at), expected);
+        }
     }
 
     #[test]

@@ -151,7 +151,7 @@ pub struct VmInfo {
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum Request {
     Run {
-        spec: VmSpec,
+        spec: Box<VmSpec>,
     },
     List,
     Stop {

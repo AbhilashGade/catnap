@@ -161,7 +161,12 @@ fn run(paths: &Paths, args: RunArgs) -> Result<ExitCode> {
     if args.interactive {
         return run_interactive(paths, &spec);
     }
-    match request(paths, &Request::Run { spec })? {
+    match request(
+        paths,
+        &Request::Run {
+            spec: Box::new(spec),
+        },
+    )? {
         Response::Vm { vm } => {
             let pid = vm.pid.map_or_else(|| "?".to_string(), |p| p.to_string());
             println!("{} started (pid {pid})", vm.name);

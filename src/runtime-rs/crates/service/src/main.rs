@@ -258,7 +258,7 @@ impl Daemon {
 
     async fn handle(self: &Arc<Self>, request: Request) -> Response {
         let result = match request {
-            Request::Run { spec } => self.run(spec).await.map(|vm| Response::Vm { vm }),
+            Request::Run { spec } => self.run(*spec).await.map(|vm| Response::Vm { vm }),
             Request::List => Ok(Response::Vms {
                 vms: self.list().await,
             }),

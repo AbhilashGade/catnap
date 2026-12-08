@@ -1,0 +1,4 @@
+# Rust ships musl's startup objects for this target, so its bundled lld can
+# link static guest tools without installing a cross C toolchain.
+[target.aarch64-unknown-linux-musl]
+linker = "rust-lld"

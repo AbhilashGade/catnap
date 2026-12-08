@@ -43,6 +43,8 @@ jobs:
           path: |
             target/release/nap
             target/release/napd
+            target/release/catnap-index
+            target/release/guest-tools/catnap-index
             target/release/catnap-shim
             target/release/catnap-agent
           if-no-files-found: error

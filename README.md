@@ -17,6 +17,7 @@ The layout follows Kata Containers (`src/libs`, `src/runtime-rs/crates`, `src/to
 | `src/runtime-rs/crates/service` | `napd`: daemon listening on `~/.catnap/napd.sock` |
 | `src/agent` | `catnap-agent`: static Linux binary in the guest that runs the workload and handles stop and `exec` requests over vsock |
 | `src/tools/nap` | `nap`: the CLI |
+| `src/tools/catnap-index` | Live trigram search over text and spreadsheets, with a Unix-socket CLI and benchmark |
 | `src/tools/osbuilder` | Builds a rootfs from the Alpine minirootfs |
 
 ## Build
@@ -24,11 +25,14 @@ The layout follows Kata Containers (`src/libs`, `src/runtime-rs/crates`, `src/to
 Requires `brew install libkrun/krun/libkrun`.
 
 ```sh
-make build   # cargo build --release, then signs catnap-shim with the hypervisor entitlement
+make build   # release host/guest binaries, then signs catnap-shim
 ```
 
 Use `make build` rather than plain `cargo build`: a rebuilt shim loses the
-entitlement, and Hypervisor.framework refuses to start it.
+entitlement, and Hypervisor.framework refuses to start it. The build produces
+both a host `catnap-index` and a static musl copy in
+`target/release/guest-tools/catnap-index`. See
+`src/tools/catnap-index/README.md` for search and benchmark commands.
 
 ## Use
 
@@ -51,6 +55,66 @@ $nap run -i --name sh --rootfs ~/.catnap/rootfs/alpine -- /bin/sh
 Guests reach the network through the host using libkrun's transparent socket
 impersonation (TSI). Publish a guest port with `-p HOST:GUEST`. Without `-p`,
 libkrun exposes every port the guest listens on.
+
+## Live file and spreadsheet search
+
+`catnap-index` watches a directory and provides grep-like, smart-case regex
+search over file names, text, CSV/TSV rows, and spreadsheet cells. Normal editor
+saves replace the indexed version, including Excel and LibreOffice's atomic
+temp-file-and-rename saves. A spreadsheet hit includes its cell address, such as
+`'Q1 2025'!B2540`.
+
+```sh
+index=target/release/catnap-index
+$index serve /path/to/files --socket /tmp/catnap-index.sock &
+
+# Fixed-string search (-F), and regex search (the default).
+$index search --socket /tmp/catnap-index.sock -F 'Overdue'
+$index search --socket /tmp/catnap-index.sock 'INV-2024-\d+'
+
+# Restrict paths, return full counters as JSON, or reconcile remote-side edits.
+$index search --socket /tmp/catnap-index.sock --path '\.xlsx$' --json 'Acme'
+$index rescan --socket /tmp/catnap-index.sock
+$index stats --socket /tmp/catnap-index.sock
+
+# One search without starting a server.
+$index once /path/to/files -F 'Overdue'
+```
+
+The index uses per-chunk trigrams, tiered immutable segments, tombstoned file
+versions, and regex verification. It is in memory and rebuilds after restart.
+The host binary is `target/release/catnap-index`; `make build` also produces a
+static Linux binary at `target/release/guest-tools/catnap-index`.
+
+| Format | Content search after editing |
+|---|---|
+| XLSX, XLSM, XLSB, XLS, ODS | Yes, with sheet and cell locations |
+| CSV, TSV, text, Markdown | Yes, with row or line locations |
+| PDF, DOCX | Not yet; reliable document-text extraction is not implemented |
+
+The 1,242-file release benchmark on an M3 Max measured these save-to-searchable
+latencies with one scan thread on local APFS:
+
+| Change | p50 | p95 | 200 ms target |
+|---|---:|---:|---|
+| Invoice XLSX (14.5 KiB) | 11.08 ms | 12.18 ms | Met |
+| Ledger XLSX (512.2 KiB) | 55.03 ms | 56.75 ms | Met |
+| Export XLSX (2.49 MiB) | 239.88 ms | 272.42 ms | Missed; parsing dominates |
+| CSV rewritten | 11.52 ms | 11.58 ms | Met |
+| Markdown saved | 11.51 ms | 11.57 ms | Met |
+| File deleted | 11.32 ms | 12.04 ms | Met |
+
+An indexed `Overdue` search returned 1,142 files, including 1,042 XLSX files, in
+0.919 ms at p50. `grep -rlF Overdue` took 365.512 ms, returned only the 100 CSV
+files, and could not read the workbooks. These are local Mac measurements, not a
+one-vCPU Linux or rclone/FUSE guarantee. Remote-side changes can require
+`rescan`; filesystem events only observe writes through the mounted kernel.
+
+See the [search guide](src/tools/catnap-index/README.md),
+[implementation overview](docs/catnap-index.md), and
+[full benchmark report](docs/benchmarks/catnap-index-m3-max-local.json). The
+standalone CLI is available now; `nap mount --index` and `nap search`
+convenience integration are not wired up yet.
 
 ## Limitations
 

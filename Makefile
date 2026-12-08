@@ -18,6 +18,9 @@ build:
 	$(CARGO) build --release --workspace
 	cd src/agent && $(CARGO) build --release
 	cp src/agent/target/aarch64-unknown-linux-musl/release/catnap-agent $(BIN_DIR)/catnap-agent
+	$(CARGO) build --release -p catnap-index --target aarch64-unknown-linux-musl
+	mkdir -p $(BIN_DIR)/guest-tools
+	cp target/aarch64-unknown-linux-musl/release/catnap-index $(BIN_DIR)/guest-tools/catnap-index
 	codesign --force --sign - --entitlements $(ENTITLEMENTS) $(BIN_DIR)/catnap-shim
 
 check:

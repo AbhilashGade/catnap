@@ -16,6 +16,9 @@ pub struct VmSpec {
     pub rootfs: PathBuf,
     pub cpus: u8,
     pub memory_mib: u32,
+    /// Optional VMM backend. `None` selects the host's default.
+    #[serde(default)]
+    pub hypervisor: Option<String>,
     /// Executable inside the guest, relative to the rootfs.
     pub exec: String,
     #[serde(default)]
@@ -53,6 +56,9 @@ impl VmSpec {
         }
         if self.memory_mib < 64 {
             return Err("memory must be at least 64 MiB".into());
+        }
+        if self.hypervisor.as_deref() == Some("") {
+            return Err("hypervisor name cannot be empty".into());
         }
         if self.exec.is_empty() {
             return Err("a command to run in the guest is required".into());
@@ -254,6 +260,7 @@ mod tests {
             rootfs: std::env::temp_dir().canonicalize().unwrap(),
             cpus: 1,
             memory_mib: 128,
+            hypervisor: None,
             exec: "/bin/sh".into(),
             args: vec!["-c".into(), "echo 'ok'".into()],
             env: vec![],
@@ -265,6 +272,10 @@ mod tests {
         // The agent reads the command from spec.json, not the kernel command line.
         spec.args[1] = r#"echo "fine""#.into();
         assert!(spec.validate().is_ok());
+        spec.hypervisor = Some("firecracker".into());
+        assert!(spec.validate().is_ok());
+        spec.hypervisor = Some(String::new());
+        assert!(spec.validate().is_err());
     }
 
     #[test]

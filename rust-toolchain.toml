@@ -1,5 +1,9 @@
 [toolchain]
 channel = "1.99.1"
 components = ["clippy", "rustfmt"]
-# The guest agent (src/agent) is a static Linux binary.
-targets = ["aarch64-unknown-linux-musl"]
+# Static Linux guest agents and tools.
+targets = [
+    "aarch64-unknown-linux-musl",
+    "x86_64-unknown-linux-musl",
+    "riscv64gc-unknown-linux-musl",
+]

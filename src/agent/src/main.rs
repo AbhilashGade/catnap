@@ -1,8 +1,11 @@
-//! catnap-agent: runs inside the guest as the process init.krun starts.
+//! catnap-agent: runs inside the guest as the process init.krun starts or as
+//! direct kernel init.
 //!
-//! It mounts the VM's state directory (virtio-fs tag `catnap`), reads the
-//! workload from `spec.json`, runs it in its own process group, and exits with
-//! its exit code, which ends the VM. A `{"op":"shutdown"}` line on vsock port
+//! With libkrun, it mounts the VM's state directory (virtio-fs tag `catnap`);
+//! image-based direct kernel init instead uses a `spec.json` injected into the
+//! root filesystem. It reads the workload from `spec.json`, runs it in its own
+//! process group, and exits with its exit code, which ends the VM. A
+//! `{"op":"shutdown"}` line on vsock port
 //! 1024 sends SIGTERM to the workload, then SIGKILL after a grace period.
 //! `{"op":"exec",...}` runs another command and streams its I/O (see exec.rs).
 
@@ -265,7 +268,15 @@ fn mount_share() -> io::Result<()> {
     if ret < 0 {
         let err = io::Error::last_os_error();
         if err.raw_os_error() != Some(libc::EBUSY) {
-            return Err(err);
+            // Image-based direct kernel init has no virtiofs share; accept only
+            // a spec that was already injected into the root filesystem.
+            let spec_is_readable = File::open(format!("{SHARE_DIR}/spec.json"))
+                .and_then(|file| file.metadata())
+                .map(|metadata| metadata.is_file())
+                .unwrap_or(false);
+            if !spec_is_readable {
+                return Err(err);
+            }
         }
     }
     Ok(())

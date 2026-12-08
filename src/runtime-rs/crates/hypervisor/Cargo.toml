@@ -1,16 +1,28 @@
 [package]
 name = "hypervisor"
-description = "Hypervisor trait and VMM backends (libkrun on macOS and Linux)"
+description = "Hypervisor trait and VMM backends (libkrun, Firecracker, QEMU)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+default = ["libkrun"]
+libkrun = ["dep:krun-ffi"]
+
 [dependencies]
 thiserror.workspace = true
 
-# libkrun only exists for macOS and Linux; other platforms build without it.
-[target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
-krun-ffi.workspace = true
+# libkrun is available on macOS and on Linux x86_64/aarch64.
+[target.'cfg(any(target_os = "macos", all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64"))))'.dependencies]
+krun-ffi = { workspace = true, optional = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc.workspace = true
+serde_json.workspace = true
+tempfile = "3.20"
+
+# libkrun uses libc for its macOS shutdown event handler too.
+[target.'cfg(target_os = "macos")'.dependencies]
 libc.workspace = true

@@ -37,7 +37,7 @@ struct Args {
     /// Static Linux catnap-agent binary. Defaults to the one next to the shim.
     #[arg(long, env = "CATNAP_AGENT")]
     agent: Option<PathBuf>,
-    /// Hypervisor backend. Defaults to the platform default (libkrun on macOS and Linux).
+    /// Hypervisor: libkrun, firecracker, qemu-riscv64, or cloud-hypervisor.
     #[arg(long, env = "CATNAP_HYPERVISOR")]
     hypervisor: Option<String>,
     /// Backend log level, 0 (off) to 5 (trace)
@@ -60,13 +60,27 @@ fn main() -> Result<()> {
         .to_path_buf();
 
     let hv = hypervisor::backend(args.hypervisor.as_deref())?;
+    let executable = std::env::current_exe()?;
 
     let agent_path = match args.agent {
         Some(path) => path,
-        None => std::env::current_exe()?.with_file_name("catnap-agent"),
+        None => {
+            let multi = executable.with_file_name(format!("catnap-agent-{}", hv.architecture()));
+            if multi.is_file() || hv.architecture() != std::env::consts::ARCH {
+                multi
+            } else {
+                // Compatibility with the original single-agent layout.
+                executable.with_file_name("catnap-agent")
+            }
+        }
     };
-    let agent = std::fs::read(&agent_path)
-        .with_context(|| format!("reading guest agent {}", agent_path.display()))?;
+    let agent = std::fs::read(&agent_path).with_context(|| {
+        format!(
+            "reading {} guest agent {}; set CATNAP_AGENT to override",
+            hv.architecture(),
+            agent_path.display()
+        )
+    })?;
     // Backends may keep a pointer to the bytes for the life of the VM.
     let agent: &'static [u8] = Box::leak(agent.into_boxed_slice());
 
@@ -85,15 +99,26 @@ fn main() -> Result<()> {
     std::fs::create_dir_all(&staging).with_context(|| format!("creating {}", staging.display()))?;
 
     // The agent applies the command, environment and working directory from spec.json.
+    let mut root_files = vec![GuestFile {
+        path: AGENT_GUEST_PATH.to_string(),
+        data: agent,
+        mode: 0o100755,
+    }];
+    if hv.name() != "libkrun" {
+        // Image-based backends have no virtio-fs share, so the agent reads this
+        // injected copy instead. libkrun continues to use the live share only.
+        let spec_data: &'static [u8] = Box::leak(raw.into_boxed_slice());
+        root_files.push(GuestFile {
+            path: "run/catnap/spec.json".to_string(),
+            data: spec_data,
+            mode: 0o100444,
+        });
+    }
     let mut config = VmConfig {
         cpus: spec.cpus,
         memory_mib: spec.memory_mib,
         rootfs: spec.rootfs.clone(),
-        root_files: vec![GuestFile {
-            path: AGENT_GUEST_PATH.to_string(),
-            data: agent,
-            mode: 0o100755,
-        }],
+        root_files,
         shares: vec![
             Share {
                 tag: SHARE_TAG.to_string(),
@@ -115,7 +140,14 @@ fn main() -> Result<()> {
         console_log: spec.console_log.clone(),
         log_level: args.log_level,
     };
-    let tools = std::env::current_exe()?.with_file_name("guest-tools");
+    let multi_tools = executable
+        .with_file_name("guest-tools")
+        .join(hv.architecture());
+    let tools = if multi_tools.is_dir() {
+        multi_tools
+    } else {
+        executable.with_file_name("guest-tools")
+    };
     if tools.is_dir() {
         config.shares.push(Share {
             tag: TOOLS_TAG.to_string(),

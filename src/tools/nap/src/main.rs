@@ -68,6 +68,9 @@ struct RunArgs {
     /// Memory in MiB
     #[arg(long, default_value_t = 512)]
     memory: u32,
+    /// VMM backend: libkrun, firecracker, qemu-riscv64, or cloud-hypervisor
+    #[arg(long, env = "CATNAP_HYPERVISOR")]
+    hypervisor: Option<String>,
     /// Publish a guest TCP port on the host (repeatable)
     #[arg(short = 'p', long = "publish", value_name = "HOST:GUEST")]
     ports: Vec<String>,
@@ -146,6 +149,7 @@ fn run(paths: &Paths, args: RunArgs) -> Result<ExitCode> {
         rootfs,
         cpus: args.cpus,
         memory_mib: args.memory,
+        hypervisor: args.hypervisor,
         exec: exec.clone(),
         args: rest.to_vec(),
         env,
@@ -178,14 +182,15 @@ fn run_interactive(paths: &Paths, spec: &VmSpec) -> Result<ExitCode> {
     fs::create_dir(&dir).with_context(|| format!("creating {}", dir.display()))?;
     let spec_path = dir.join("spec.json");
     fs::write(&spec_path, serde_json::to_vec_pretty(spec)?)?;
-    let status = Command::new(shim_path()?)
-        .arg("--spec")
-        .arg(&spec_path)
-        .env(
-            "DYLD_FALLBACK_LIBRARY_PATH",
-            catnap_types::shim_library_fallback_path(),
-        )
-        .status();
+    let mut shim = Command::new(shim_path()?);
+    shim.arg("--spec").arg(&spec_path).env(
+        "DYLD_FALLBACK_LIBRARY_PATH",
+        catnap_types::shim_library_fallback_path(),
+    );
+    if let Some(hypervisor) = &spec.hypervisor {
+        shim.arg("--hypervisor").arg(hypervisor);
+    }
+    let status = shim.status();
     for file in ["spec.json", "agent.sock"] {
         let _ = fs::remove_file(dir.join(file));
     }

@@ -4,15 +4,16 @@
 
 # catnap
 
-Linux microVMs on Apple Silicon, managed from Rust. VMs boot with
-[libkrun](https://github.com/containers/libkrun) on Hypervisor.framework.
-The layout follows Kata Containers (`src/libs`, `src/runtime-rs/crates`, `src/tools`).
+Linux microVMs on Apple Silicon and Linux hosts, managed from Rust. Backends
+include [libkrun](https://github.com/containers/libkrun), Firecracker, QEMU,
+and Cloud Hypervisor. The layout follows Kata Containers
+(`src/libs`, `src/runtime-rs/crates`, `src/tools`).
 
 | Path | Contents |
 |---|---|
 | `src/libs/krun-ffi` | Hand-written FFI for the libkrun C API, linked from `/opt/homebrew/lib` (override with `LIBKRUN_LIB_DIR`) |
 | `src/libs/catnap-types` | VM spec, control protocol, state paths |
-| `src/runtime-rs/crates/hypervisor` | `Hypervisor` trait and backends. `libkrun` (macOS, Linux) is the only one so far; Windows has none yet |
+| `src/runtime-rs/crates/hypervisor` | `Hypervisor` trait and backends: libkrun on macOS/Linux, Firecracker on Linux x86_64/ARM64, and QEMU or Cloud Hypervisor for RISC-V 64 |
 | `src/runtime-rs/crates/shim` | `catnap-shim`: one process per VM, which becomes the VM |
 | `src/runtime-rs/crates/service` | `napd`: daemon listening on `~/.catnap/napd.sock` |
 | `src/agent` | `catnap-agent`: static Linux binary in the guest that runs the workload and handles stop and `exec` requests over vsock |
@@ -22,7 +23,13 @@ The layout follows Kata Containers (`src/libs`, `src/runtime-rs/crates`, `src/to
 
 ## Build
 
-Requires `brew install libkrun/krun/libkrun`.
+Requires libkrun and Zig (for RISC-V musl libc). On macOS:
+
+```sh
+brew install libkrun/krun/libkrun zig
+```
+
+Then:
 
 ```sh
 make build   # release host/guest binaries, then signs catnap-shim
@@ -30,8 +37,8 @@ make build   # release host/guest binaries, then signs catnap-shim
 
 Use `make build` rather than plain `cargo build`: a rebuilt shim loses the
 entitlement, and Hypervisor.framework refuses to start it. The build produces
-both a host `catnap-index` and a static musl copy in
-`target/release/guest-tools/catnap-index`. See
+a host `catnap-index`, static musl agents for aarch64/x86_64/RISC-V 64, and
+matching indexers under `target/release/guest-tools/<architecture>/`. See
 `src/tools/catnap-index/README.md` for search and benchmark commands.
 
 ## Use
@@ -55,6 +62,30 @@ $nap run -i --name sh --rootfs ~/.catnap/rootfs/alpine -- /bin/sh
 Guests reach the network through the host using libkrun's transparent socket
 impersonation (TSI). Publish a guest port with `-p HOST:GUEST`. Without `-p`,
 libkrun exposes every port the guest listens on.
+
+## Hypervisor and architecture selection
+
+libkrun remains the default on macOS and Linux x86_64/ARM64. Choose another
+backend per VM; the selection is stored in `spec.json`:
+
+```sh
+# Native Linux x86_64/ARM64 with Firecracker (requires KVM and a guest kernel).
+export CATNAP_FIRECRACKER_KERNEL=/path/to/vmlinux
+$nap run --name fc --hypervisor firecracker --rootfs ~/.catnap/rootfs/alpine -- /bin/true
+
+# RISC-V 64 through QEMU (KVM on RISC-V hosts, TCG emulation otherwise).
+make rootfs-riscv64
+export CATNAP_QEMU_RISCV64_KERNEL=/path/to/riscv64/vmlinux
+$nap run --name rv --hypervisor qemu-riscv64 --rootfs ~/.catnap/rootfs/alpine-riscv64 -- /bin/true
+
+# Experimental RISC-V 64 Cloud Hypervisor (requires RISC-V KVM, AIA, Smstateen).
+export CATNAP_CLOUD_HYPERVISOR_KERNEL=/path/to/riscv64/Image
+$nap run --name ch --hypervisor cloud-hypervisor --rootfs ~/.catnap/rootfs/alpine-riscv64 -- /bin/true
+```
+
+The image-based backends support boot, logs, agent exec, exit codes, and stop.
+They currently do not support hot mounts or published network ports. See
+[hypervisor requirements and limitations](docs/hypervisors.md).
 
 ## Live file and spreadsheet search
 

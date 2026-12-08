@@ -293,13 +293,15 @@ impl Daemon {
         fs::write(&spec_path, serde_json::to_vec_pretty(&spec)?)?;
         let shim_log = File::create(dir.join("shim.log"))?;
 
-        let mut child = Command::new(&self.shim)
-            .arg("--spec")
-            .arg(&spec_path)
-            .env(
-                "DYLD_FALLBACK_LIBRARY_PATH",
-                catnap_types::shim_library_fallback_path(),
-            )
+        let mut shim = Command::new(&self.shim);
+        shim.arg("--spec").arg(&spec_path).env(
+            "DYLD_FALLBACK_LIBRARY_PATH",
+            catnap_types::shim_library_fallback_path(),
+        );
+        if let Some(hypervisor) = &spec.hypervisor {
+            shim.arg("--hypervisor").arg(hypervisor);
+        }
+        let mut child = shim
             .stdin(Stdio::null())
             .stdout(shim_log.try_clone()?)
             .stderr(shim_log)

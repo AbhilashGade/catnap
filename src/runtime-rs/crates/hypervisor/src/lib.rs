@@ -4,20 +4,61 @@
 //! backend picked with [`backend`]. This follows Kata's runtime-rs hypervisor
 //! crate: one trait, one module per VMM.
 //!
-//! | Backend | Platforms | Notes |
-//! |---|---|---|
-//! | `libkrun` | macOS (Hypervisor.framework), Linux (KVM) | default on both |
+//! | Backend | Platforms | Guest architectures | Notes |
+//! |---|---|---|---|
+//! | `libkrun` | macOS (Hypervisor.framework), Linux (KVM) | Host x86_64/aarch64 | default where available |
+//! | `firecracker` | Linux (KVM) | Host x86_64/aarch64 | ext4 image root, vsock proxy |
+//! | `qemu-riscv64` | Linux (KVM or TCG) | riscv64 | ext4 image root, vsock proxy |
+//! | `cloud-hypervisor` | riscv64 Linux (KVM, experimental) | riscv64 | AIA + Smstateen required |
 //!
 //! Windows has no backend yet, so [`backend`] returns [`Error::NoBackend`] there.
 
 use std::io;
 use std::path::PathBuf;
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(target_os = "linux")]
+mod cloud_hypervisor;
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+mod firecracker;
+#[cfg(all(
+    feature = "libkrun",
+    any(
+        target_os = "macos",
+        all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )
+    )
+))]
 mod libkrun;
+#[cfg(target_os = "linux")]
+mod process;
+#[cfg(target_os = "linux")]
+mod qemu_riscv64;
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(all(target_os = "linux", target_arch = "riscv64"))]
+pub use cloud_hypervisor::CloudHypervisor;
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+pub use firecracker::Firecracker;
+#[cfg(all(
+    feature = "libkrun",
+    any(
+        target_os = "macos",
+        all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )
+    )
+))]
 pub use libkrun::Libkrun;
+#[cfg(target_os = "linux")]
+pub use qemu_riscv64::QemuRiscv64;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -33,6 +74,22 @@ pub enum Error {
     NoBackend { os: &'static str },
     #[error("hypervisor backend {name:?} is not available on {os}")]
     UnknownBackend { name: String, os: &'static str },
+    #[error("hypervisor backend {backend} does not support {architecture} on {os}")]
+    UnsupportedArchitecture {
+        backend: &'static str,
+        architecture: &'static str,
+        os: &'static str,
+    },
+    #[error("{backend} does not support {feature}")]
+    Unsupported {
+        backend: &'static str,
+        feature: String,
+    },
+    #[error("{backend}: {message}")]
+    Backend {
+        backend: &'static str,
+        message: String,
+    },
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -82,15 +139,36 @@ pub struct VmConfig {
 pub trait Hypervisor {
     fn name(&self) -> &'static str;
 
+    /// Architecture used to select guest userspace binaries.
+    fn architecture(&self) -> &'static str {
+        std::env::consts::ARCH
+    }
+
     /// Boots `config` in the calling process. On success the process becomes the
-    /// VM and exits with the guest's exit code, so this only ever returns an error.
+    /// VM (or supervises one VMM process) and exits with the guest's exit code,
+    /// so this only ever returns an error.
     fn boot(&self, config: &VmConfig) -> Error;
 }
 
 /// Backends compiled into this build, default first.
 pub fn available() -> &'static [&'static str] {
-    if cfg!(any(target_os = "macos", target_os = "linux")) {
+    if cfg!(all(feature = "libkrun", target_os = "macos")) {
         &["libkrun"]
+    } else if cfg!(all(
+        feature = "libkrun",
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )) {
+        &["libkrun", "firecracker", "qemu-riscv64"]
+    } else if cfg!(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )) {
+        &["firecracker", "qemu-riscv64"]
+    } else if cfg!(all(target_os = "linux", target_arch = "riscv64")) {
+        &["qemu-riscv64", "cloud-hypervisor"]
+    } else if cfg!(target_os = "linux") {
+        &["qemu-riscv64"]
     } else {
         &[]
     }
@@ -99,6 +177,7 @@ pub fn available() -> &'static [&'static str] {
 /// Returns the backend called `name`, or the platform default when `name` is `None`.
 pub fn backend(name: Option<&str>) -> Result<Box<dyn Hypervisor>> {
     let os = std::env::consts::OS;
+    let architecture = std::env::consts::ARCH;
     let name = match name {
         Some(name) => name,
         None => available()
@@ -106,9 +185,48 @@ pub fn backend(name: Option<&str>) -> Result<Box<dyn Hypervisor>> {
             .copied()
             .ok_or(Error::NoBackend { os })?,
     };
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(all(
+        feature = "libkrun",
+        any(
+            target_os = "macos",
+            all(
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            )
+        )
+    ))]
     if name == "libkrun" {
         return Ok(Box::new(Libkrun));
+    }
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    if name == "firecracker" {
+        return Ok(Box::new(Firecracker));
+    }
+    #[cfg(target_os = "linux")]
+    if name == "qemu-riscv64" {
+        return Ok(Box::new(QemuRiscv64));
+    }
+    #[cfg(all(target_os = "linux", target_arch = "riscv64"))]
+    if name == "cloud-hypervisor" {
+        return Ok(Box::new(CloudHypervisor));
+    }
+    if (matches!(name, "firecracker" | "cloud-hypervisor")
+        || (name == "libkrun" && cfg!(feature = "libkrun")))
+        && cfg!(target_os = "linux")
+    {
+        return Err(Error::UnsupportedArchitecture {
+            backend: match name {
+                "libkrun" => "libkrun",
+                "firecracker" => "firecracker",
+                "cloud-hypervisor" => "cloud-hypervisor",
+                _ => unreachable!(),
+            },
+            architecture,
+            os,
+        });
     }
     Err(Error::UnknownBackend {
         name: name.to_string(),
@@ -128,9 +246,49 @@ mod tests {
         ));
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(all(
+        feature = "libkrun",
+        any(
+            target_os = "macos",
+            all(
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            )
+        )
+    ))]
     #[test]
     fn default_is_libkrun() {
         assert_eq!(backend(None).unwrap().name(), "libkrun");
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[test]
+    fn native_process_backend_has_host_architecture() {
+        let backend = backend(Some("firecracker")).unwrap();
+        assert_eq!(backend.name(), "firecracker");
+        assert_eq!(backend.architecture(), std::env::consts::ARCH);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn qemu_riscv64_selects_riscv_userspace() {
+        let backend = backend(Some("qemu-riscv64")).unwrap();
+        assert_eq!(backend.name(), "qemu-riscv64");
+        assert_eq!(backend.architecture(), "riscv64");
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        not(any(target_arch = "x86_64", target_arch = "aarch64"))
+    ))]
+    #[test]
+    fn unsupported_native_backends_report_architecture() {
+        assert!(matches!(
+            backend(Some("firecracker")),
+            Err(Error::UnsupportedArchitecture { .. })
+        ));
     }
 }

@@ -1,7 +1,13 @@
 [build]
 target = "aarch64-unknown-linux-musl"
 
-# Rust ships musl's startup objects for this target, so its bundled lld can
-# link a static binary without a cross C toolchain.
+# Rust ships musl's startup objects for these targets, so its bundled lld can
+# link static binaries without a cross C toolchain.
 [target.aarch64-unknown-linux-musl]
 linker = "rust-lld"
+
+[target.x86_64-unknown-linux-musl]
+linker = "rust-lld"
+
+[target.riscv64gc-unknown-linux-musl]
+linker = ".cargo/riscv64-musl-linker.sh"

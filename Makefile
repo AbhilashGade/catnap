@@ -3,37 +3,57 @@ BIN_DIR := target/release
 ENTITLEMENTS := src/runtime-rs/crates/shim/entitlements.plist
 ROOTFS ?= $(HOME)/.catnap/rootfs/alpine
 UBUNTU_ROOTFS ?= $(HOME)/.catnap/rootfs/ubuntu-26.04
+HOST_ARCH ?= $(shell uname -m | sed 's/^arm64$$/aarch64/')
+HOST_OS ?= $(shell uname -s)
+GUEST_BUILDS := aarch64-unknown-linux-musl:aarch64 x86_64-unknown-linux-musl:x86_64 riscv64gc-unknown-linux-musl:riscv64
 
-.PHONY: all build check rootfs rootfs-ubuntu rclone clean
+.PHONY: all build check rootfs rootfs-x86_64 rootfs-riscv64 rootfs-ubuntu rclone clean
 
 all: build
 
 # Verified rclone for `nap mount --remote`, shared read-only into every guest.
 rclone:
-	src/tools/osbuilder/fetch-rclone.sh $(BIN_DIR)/guest-tools
+	src/tools/osbuilder/fetch-rclone.sh $(BIN_DIR)/guest-tools/$(HOST_ARCH) $(HOST_ARCH)
 
 # Hypervisor.framework refuses to run unless the process carries the
 # com.apple.security.hypervisor entitlement, so the shim is re-signed after every build.
 build:
 	$(CARGO) build --release --workspace
-	cd src/agent && $(CARGO) build --release
-	cp src/agent/target/aarch64-unknown-linux-musl/release/catnap-agent $(BIN_DIR)/catnap-agent
-	$(CARGO) build --release -p catnap-index --target aarch64-unknown-linux-musl
-	mkdir -p $(BIN_DIR)/guest-tools
-	cp target/aarch64-unknown-linux-musl/release/catnap-index $(BIN_DIR)/guest-tools/catnap-index
+	for guest in $(GUEST_BUILDS); do \
+		target=$${guest%%:*}; arch=$${guest##*:}; \
+		(cd src/agent && $(CARGO) build --release --target $$target); \
+		cp src/agent/target/$$target/release/catnap-agent $(BIN_DIR)/catnap-agent-$$arch; \
+		$(CARGO) build --release -p catnap-index --target $$target; \
+		mkdir -p $(BIN_DIR)/guest-tools/$$arch; \
+		cp target/$$target/release/catnap-index $(BIN_DIR)/guest-tools/$$arch/catnap-index; \
+	done
+	cp $(BIN_DIR)/catnap-agent-$(HOST_ARCH) $(BIN_DIR)/catnap-agent
+	cp $(BIN_DIR)/guest-tools/$(HOST_ARCH)/catnap-index $(BIN_DIR)/guest-tools/catnap-index
+ifeq ($(HOST_OS),Darwin)
 	codesign --force --sign - --entitlements $(ENTITLEMENTS) $(BIN_DIR)/catnap-shim
+endif
 
 check:
 	$(CARGO) fmt --all -- --check
 	$(CARGO) clippy --workspace --all-targets -- -D warnings
 	$(CARGO) test --workspace
-	cd src/agent && $(CARGO) fmt -- --check && $(CARGO) clippy --release -- -D warnings
+	cd src/agent && $(CARGO) fmt -- --check
+	for guest in $(GUEST_BUILDS); do \
+		target=$${guest%%:*}; \
+		(cd src/agent && $(CARGO) clippy --release --target $$target -- -D warnings); \
+	done
 
 rootfs:
-	src/tools/osbuilder/alpine-rootfs.sh $(ROOTFS)
+	src/tools/osbuilder/alpine-rootfs.sh $(ROOTFS) aarch64
+
+rootfs-x86_64:
+	src/tools/osbuilder/alpine-rootfs.sh $(HOME)/.catnap/rootfs/alpine-x86_64 x86_64
+
+rootfs-riscv64:
+	src/tools/osbuilder/alpine-rootfs.sh $(HOME)/.catnap/rootfs/alpine-riscv64 riscv64
 
 rootfs-ubuntu:
-	src/tools/osbuilder/ubuntu-rootfs.sh $(UBUNTU_ROOTFS)
+	src/tools/osbuilder/ubuntu-rootfs.sh $(UBUNTU_ROOTFS) 26.04.1 arm64
 
 clean:
 	$(CARGO) clean

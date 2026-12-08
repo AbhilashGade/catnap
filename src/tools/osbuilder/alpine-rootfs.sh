@@ -1,11 +1,19 @@
 #!/usr/bin/env bash
 # Builds a microVM root filesystem from the latest stable Alpine Linux
-# minirootfs for aarch64. The tarball is checked against the SHA-256 that
-# Alpine publishes next to it.
+# minirootfs for the selected architecture (aarch64 by default). The tarball
+# is checked against the SHA-256 that Alpine publishes next to it.
 set -euo pipefail
 
-dest="${1:?usage: $0 <destination-dir>}"
-base="https://dl-cdn.alpinelinux.org/alpine/latest-stable/releases/aarch64"
+dest="${1:?usage: $0 <destination-dir> [aarch64|x86_64|riscv64]}"
+arch="${2:-aarch64}"
+case "$arch" in
+  aarch64 | x86_64 | riscv64) ;;
+  *)
+    echo "usage: $0 <destination-dir> [aarch64|x86_64|riscv64]" >&2
+    exit 2
+    ;;
+esac
+base="https://dl-cdn.alpinelinux.org/alpine/latest-stable/releases/$arch"
 
 if [ -d "$dest" ] && [ -n "$(ls -A "$dest")" ]; then
   echo "error: $dest already exists and is not empty" >&2
@@ -16,7 +24,7 @@ tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 
 curl -fsSL "$base/latest-releases.yaml" -o "$tmp/releases.yaml"
-file="$(awk '$1 == "file:" && $2 ~ /^alpine-minirootfs-.*-aarch64\.tar\.gz$/ { print $2; exit }' "$tmp/releases.yaml")"
+file="$(awk -v arch="$arch" '$1 == "file:" && $2 ~ ("^alpine-minirootfs-.*-" arch "\\.tar\\.gz$") { print $2; exit }' "$tmp/releases.yaml")"
 if [ -z "$file" ]; then
   echo "error: no minirootfs entry in $base/latest-releases.yaml" >&2
   exit 1

@@ -42,4 +42,4 @@ jobs:
       - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
-      - run: shellcheck src/tools/osbuilder/*.sh
+      - run: shellcheck src/tools/osbuilder/*.sh .cargo/riscv64-musl-linker.sh src/agent/.cargo/riscv64-musl-linker.sh

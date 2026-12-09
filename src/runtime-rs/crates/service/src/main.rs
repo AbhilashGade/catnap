@@ -32,7 +32,25 @@ struct Args {
     /// Signed catnap-shim binary. Defaults to the one next to napd.
     #[arg(long, env = "CATNAP_SHIM")]
     shim: Option<PathBuf>,
+    /// Give VMs started with `nap run --net` an interface on a host bridge,
+    /// with NAT, egress policy and a DNS proxy. Linux, as root.
+    #[arg(long)]
+    network: bool,
+    /// Subnet for VM addresses; the bridge takes the first address.
+    #[arg(
+        long,
+        value_name = "CIDR",
+        default_value = "10.88.0.0/24",
+        requires = "network"
+    )]
+    subnet: String,
+    /// DNS server the proxy forwards to. Defaults to the first nameserver in /etc/resolv.conf.
+    #[arg(long, value_name = "IP:PORT", requires = "network")]
+    dns_upstream: Option<std::net::SocketAddr>,
 }
+
+/// Backends that attach a VM to a TAP device on the bridge.
+const NETWORKED_BACKENDS: [&str; 3] = ["firecracker", "qemu-riscv64", "cloud-hypervisor"];
 
 struct Vm {
     spec: VmSpec,
@@ -53,6 +71,13 @@ impl Vm {
             memory_mib: self.spec.memory_mib,
             ports: self.spec.ports.clone(),
             command: self.spec.command_line(),
+            ip: self
+                .spec
+                .net
+                .as_ref()
+                .and_then(|n| n.assigned.as_ref())
+                .filter(|_| self.state.is_active())
+                .map(|a| a.ip),
         }
     }
 }
@@ -61,6 +86,8 @@ struct Daemon {
     paths: Paths,
     shim: PathBuf,
     vms: Mutex<HashMap<String, Vm>>,
+    #[cfg(target_os = "linux")]
+    network: Option<Arc<catnet::Network>>,
 }
 
 #[tokio::main]
@@ -87,10 +114,27 @@ async fn main() -> Result<()> {
 
     let vms = load_vms(&paths);
     info!(count = vms.len(), "loaded microVMs from disk");
+    #[cfg(target_os = "linux")]
+    let network = if args.network {
+        let config = catnet::Config::new(Some(&args.subnet), args.dns_upstream)?;
+        Some(
+            catnet::Network::start(config)
+                .await
+                .context("setting up VM networking (napd --network needs root)")?,
+        )
+    } else {
+        None
+    };
+    #[cfg(not(target_os = "linux"))]
+    if args.network {
+        bail!("--network is only available on Linux");
+    }
     let daemon = Arc::new(Daemon {
         paths,
         shim,
         vms: Mutex::new(vms),
+        #[cfg(target_os = "linux")]
+        network,
     });
     let mut sigterm = signal(SignalKind::terminate())?;
     let mut sigint = signal(SignalKind::interrupt())?;
@@ -282,10 +326,62 @@ impl Daemon {
 
     async fn run(self: &Arc<Self>, mut spec: VmSpec) -> Result<VmInfo> {
         spec.validate().map_err(anyhow::Error::msg)?;
-        let mut vms = self.vms.lock().await;
+        let vms = self.vms.lock().await;
         if vms.get(&spec.name).is_some_and(|vm| vm.state.is_active()) {
             bail!("microVM {} is already running", spec.name);
         }
+        let previous_ip = vms
+            .get(&spec.name)
+            .and_then(|vm| vm.spec.net.as_ref())
+            .and_then(|n| n.assigned.as_ref())
+            .map(|a| a.ip);
+        let name = spec.name.clone();
+        self.attach_network(&mut spec, previous_ip).await?;
+        let result = self.start_vm(vms, spec).await;
+        if result.is_err() {
+            self.detach_network(&name).await;
+        }
+        result
+    }
+
+    /// Gives a `--net` VM its address and TAP device, recorded in its spec.
+    async fn attach_network(
+        &self,
+        spec: &mut VmSpec,
+        previous_ip: Option<std::net::Ipv4Addr>,
+    ) -> Result<()> {
+        let Some(net) = spec.net.as_mut() else {
+            return Ok(());
+        };
+        let backend = spec.hypervisor.as_deref().unwrap_or("the default backend");
+        if !NETWORKED_BACKENDS.contains(&backend) {
+            bail!(
+                "--net needs --hypervisor {} ({backend} has no TAP networking)",
+                NETWORKED_BACKENDS.join(", ")
+            );
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(network) = &self.network {
+            net.assigned = Some(network.attach(&spec.name, net, previous_ip).await?);
+            return Ok(());
+        }
+        let _ = (net, previous_ip);
+        bail!("--net needs napd started with --network")
+    }
+
+    async fn detach_network(&self, name: &str) {
+        #[cfg(target_os = "linux")]
+        if let Some(network) = &self.network {
+            network.detach(name).await;
+        }
+        let _ = name;
+    }
+
+    async fn start_vm(
+        self: &Arc<Self>,
+        mut vms: tokio::sync::MutexGuard<'_, HashMap<String, Vm>>,
+        mut spec: VmSpec,
+    ) -> Result<VmInfo> {
         let dir = self.paths.vm_dir(&spec.name);
         create_private_dir(&dir)?;
         if !uses_temporary_image_root(spec.hypervisor.as_deref()) {
@@ -358,6 +454,7 @@ impl Daemon {
                 }
             };
             info!(%name, ?code, "microVM exited");
+            daemon.detach_network(&name).await;
             if let Some(vm) = daemon.vms.lock().await.get_mut(&name)
                 && vm.pid == pid
             {

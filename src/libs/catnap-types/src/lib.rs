@@ -6,6 +6,8 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+pub mod net;
+
 pub const MAX_NAME_LEN: usize = 63;
 
 /// SCUDA's default port. The guest agent listens on 127.0.0.1 at this port and
@@ -54,6 +56,9 @@ pub struct VmSpec {
     /// needs no GPU device or NVIDIA kernel driver.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gpu_remote: Option<String>,
+    /// Give the VM a network interface on napd's bridge (image backends).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub net: Option<net::NetSpec>,
 }
 
 impl VmSpec {
@@ -102,6 +107,9 @@ impl VmSpec {
         }
         if let Some(address) = &self.gpu_remote {
             validate_host_port(address)?;
+        }
+        if let Some(net) = &self.net {
+            net.validate()?;
         }
         Ok(())
     }
@@ -219,6 +227,9 @@ pub struct VmInfo {
     pub memory_mib: u32,
     pub ports: Vec<String>,
     pub command: String,
+    /// The VM's address on napd's bridge, when it has networking.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ip: Option<std::net::Ipv4Addr>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -344,6 +355,7 @@ mod tests {
             gpu: false,
             gpu_devices: vec![],
             gpu_remote: None,
+            net: None,
         };
         assert!(spec.validate().is_ok());
         // The agent reads the command from spec.json, not the kernel command line.
@@ -391,6 +403,7 @@ mod tests {
             gpu: true,
             gpu_devices: vec!["0000:01:00.0".into()],
             gpu_remote: Some("127.0.0.1:14833".into()),
+            net: None,
         };
         assert!(spec.validate().is_ok());
         spec.gpu_devices.push("0000:01:00.0".into());

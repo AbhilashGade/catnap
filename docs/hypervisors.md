@@ -147,12 +147,15 @@ logs, the guest agent, `nap exec`, workload exit codes, and orderly/forced stop.
 It deliberately rejects explicit port mappings and unknown directory shares.
 
 - No `nap mount`, remote rclone mounts, or live directory hotplugging yet.
-- No transparent libkrun-style networking or `-p/--publish` yet; the VMs boot
-  without a network interface.
+- No `-p/--publish`. Without `--net` the VMs boot with no network
+  interface. With `napd --network` and `--net`, `--allow` or `--no-egress`,
+  they get a TAP device on napd's bridge with NAT and egress policy (see
+  [networking.md](networking.md)).
 - One agent vsock listener per VM.
 - No virtio-gpu (`--gpu`). Use VFIO passthrough (`--gpu-device`) instead.
 - Temporary image-root changes are not copied back to the host directory.
 
 Use libkrun when you need the existing virtio-fs, mount, or TSI networking
-features. Kernel/KVM boot integration requires a compatible Linux host; macOS
+features; use these backends with `--net` when outbound traffic must be
+controlled. Kernel/KVM boot integration requires a compatible Linux host; macOS
 CI performs compile and configuration tests only.

@@ -23,6 +23,7 @@ use serde::Deserialize;
 
 mod exec;
 mod gpu_remote;
+mod net;
 mod remote;
 
 const SHARE_TAG: &str = "catnap";
@@ -44,6 +45,11 @@ struct Spec {
     /// Set by `nap run --gpu-remote`: relay SCUDA connections to the host.
     #[serde(default)]
     gpu_remote: Option<String>,
+    #[serde(default)]
+    name: Option<String>,
+    /// Set by `nap run --net`; napd fills in the address.
+    #[serde(default)]
+    net: Option<net::Net>,
 }
 
 #[derive(Deserialize)]
@@ -304,6 +310,9 @@ fn run() -> Result<i32, (i32, String)> {
         serde_json::from_slice(&raw).map_err(|e| setup(format!("parsing spec.json: {e}")))?;
     let listener =
         vsock_listen(AGENT_PORT).map_err(|e| setup(format!("vsock port {AGENT_PORT}: {e}")))?;
+    if let Some(net) = &spec.net {
+        net::setup(spec.name.as_deref(), net);
+    }
     if spec.gpu_remote.is_some()
         && let Err(err) = gpu_remote::start()
     {

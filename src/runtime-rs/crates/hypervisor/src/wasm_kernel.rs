@@ -275,6 +275,13 @@ fn kernel_cmdline(init: &str) -> Result<String> {
 }
 
 fn run(config: &VmConfig) -> Result<()> {
+    if config.net.is_some() {
+        return Err(Error::Unsupported {
+            backend: NAME,
+            feature: "a network interface (--net): the WebAssembly kernel has no TAP device"
+                .to_string(),
+        });
+    }
     if !config.vfio_devices.is_empty() {
         return Err(Error::Unsupported {
             backend: NAME,

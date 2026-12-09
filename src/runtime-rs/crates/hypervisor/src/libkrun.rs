@@ -58,6 +58,12 @@ fn configure(config: &VmConfig) -> Result<Context> {
             feature: "VFIO device passthrough (--gpu-device); use --gpu for virtio-gpu, or the firecracker backend".to_string(),
         });
     }
+    if config.net.is_some() {
+        return Err(Error::Unsupported {
+            backend: "libkrun",
+            feature: "--net: libkrun guests already reach the network through TSI, which napd's bridge and egress policy can't control; use firecracker".to_string(),
+        });
+    }
     if config.gpu_remote.is_some() {
         return Err(Error::Unsupported {
             backend: "libkrun",

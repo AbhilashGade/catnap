@@ -294,6 +294,23 @@ fn validate_config(config: &VmConfig, backend: &'static str) -> Result<()> {
             feature: "GPU remoting (--gpu-remote); use firecracker or cloud-hypervisor".to_string(),
         });
     }
+    if config.net.is_some()
+        && !matches!(backend, "firecracker" | "qemu-riscv64" | "cloud-hypervisor")
+    {
+        return Err(Error::Unsupported {
+            backend,
+            feature: "a network interface (--net)".to_string(),
+        });
+    }
+    if let Some(nic) = &config.net {
+        reject_nul("TAP device", nic.tap.as_bytes())?;
+        if nic.tap.contains(',') || nic.mac.contains(',') {
+            return Err(backend_error(
+                backend,
+                "TAP device and MAC cannot contain commas".into(),
+            ));
+        }
+    }
     if !config.ports.is_empty() {
         return Err(Error::Unsupported {
             backend,
@@ -1397,6 +1414,7 @@ mod tests {
             gpu: false,
             vfio_devices: Vec::new(),
             gpu_remote: None,
+            net: None,
         }
     }
 

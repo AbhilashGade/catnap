@@ -12,8 +12,9 @@
 //! Its userspace vsock implementation uses Firecracker's UDS `CONNECT PORT\n`
 //! and `OK ...\n` protocol, so this backend reuses that proxy rather than host
 //! AF_VSOCK. Host PCI devices in `VmConfig::vfio_devices` are passed through
-//! with `--device path=/sys/bus/pci/devices/<address>/`. Networking, hot
-//! mounts, and non-default shares remain unsupported.
+//! with `--device path=/sys/bus/pci/devices/<address>/`. With
+//! `VmConfig::net` the guest gets `--net tap=...` on napd's TAP device. Hot
+//! mounts and non-default shares remain unsupported.
 
 use std::ffi::OsString;
 use std::os::unix::ffi::OsStrExt;
@@ -86,6 +87,10 @@ fn run(config: &VmConfig) -> Result<()> {
         &socket,
     )?;
     arguments.extend(vfio_arguments(&vfio)?);
+    if let Some(nic) = &config.net {
+        arguments.push(OsString::from("--net"));
+        arguments.push(OsString::from(format!("tap={},mac={}", nic.tap, nic.mac)));
+    }
     if let Some(target) = &config.gpu_remote {
         // Cloud Hypervisor uses Firecracker's `<socket>_<port>` naming for
         // guest-initiated vsock connections.

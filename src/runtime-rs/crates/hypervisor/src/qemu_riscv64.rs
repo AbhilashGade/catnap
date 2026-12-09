@@ -91,6 +91,9 @@ fn run(config: &VmConfig) -> Result<()> {
         &accel,
     )?;
     arguments.extend(vfio_arguments(&config.vfio_devices));
+    if let Some(nic) = &config.net {
+        arguments.extend(nic_arguments(nic));
+    }
     let mut command = Command::new(binary);
     command.args(arguments);
     vm.run(command, config.console_log.as_deref())
@@ -170,6 +173,19 @@ fn qemu_arguments(
     ])
 }
 
+/// A virtio-net device on napd's TAP device (which validate_config keeps comma-free).
+fn nic_arguments(nic: &crate::GuestNic) -> Vec<OsString> {
+    vec![
+        OsString::from("-netdev"),
+        OsString::from(format!(
+            "tap,id=net0,ifname={},script=no,downscript=no",
+            nic.tap
+        )),
+        OsString::from("-device"),
+        OsString::from(format!("virtio-net-pci,netdev=net0,mac={}", nic.mac)),
+    ]
+}
+
 /// `-device vfio-pci,host=...` for each passed-through host PCI device.
 fn vfio_arguments(devices: &[String]) -> Vec<OsString> {
     devices
@@ -247,6 +263,22 @@ mod tests {
                 "none",
                 "-accel",
                 "tcg",
+            ]
+        );
+    }
+
+    #[test]
+    fn nic_uses_the_tap_device() {
+        assert_eq!(
+            strings(nic_arguments(&crate::GuestNic {
+                tap: "cn0a580002".into(),
+                mac: "02:ca:0a:58:00:02".into()
+            })),
+            [
+                "-netdev",
+                "tap,id=net0,ifname=cn0a580002,script=no,downscript=no",
+                "-device",
+                "virtio-net-pci,netdev=net0,mac=02:ca:0a:58:00:02"
             ]
         );
     }

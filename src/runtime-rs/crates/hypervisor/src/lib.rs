@@ -160,6 +160,15 @@ pub struct VmConfig {
     /// TCP address of a SCUDA server. Guest connections to host vsock port
     /// [`GPU_REMOTE_PORT`] are forwarded to it.
     pub gpu_remote: Option<String>,
+    /// A virtio-net interface backed by a host TAP device that napd created.
+    pub net: Option<GuestNic>,
+}
+
+/// A guest network interface on a host TAP device.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GuestNic {
+    pub tap: String,
+    pub mac: String,
 }
 
 /// Vsock port the guest agent's SCUDA relay connects to on the host (CID 2).

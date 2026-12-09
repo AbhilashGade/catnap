@@ -1,0 +1,25 @@
+#!/bin/sh
+# Stands in for Firecracker in tests/net/run.sh: reads the config catnap wrote
+# and the spec catnap put in the rootfs image, then runs the workload's shell
+# command inside fakevm on the VM's TAP device.
+set -eu
+config=""
+while [ $# -gt 0 ]; do
+  case "$1" in --config-file) config="$2"; shift 2 ;; *) shift ;; esac
+done
+here=$(dirname "$(readlink -f "$0")")
+eval "$(python3 - "$config" <<'PY'
+import json, shlex, subprocess, sys
+cfg = json.load(open(sys.argv[1]))
+nic = cfg["network-interfaces"][0]
+image = cfg["drives"][0]["path_on_host"]
+spec = json.loads(subprocess.run(["debugfs", "-R", "cat /run/catnap/spec.json", image],
+                                 capture_output=True, check=True).stdout)
+a = spec["net"]["assigned"]
+cmd = " ".join(spec["args"][1:]) if spec["exec"] == "/bin/sh" else " ".join([spec["exec"], *spec["args"]])
+for k, v in dict(TAP=nic["host_dev_name"], MAC=nic["guest_mac"], CIDR=f'{a["ip"]}/{a["prefix"]}',
+                 GW=a["gateway"], DNS=a["dns"], MTU=a["mtu"], CMD=cmd).items():
+    print(f"{k}={shlex.quote(str(v))}")
+PY
+)"
+exec "$here/fakevm" "$TAP" "$MAC" "$CIDR" "$GW" "$DNS" "$MTU" "$CMD"

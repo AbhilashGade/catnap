@@ -1,0 +1,18 @@
+[package]
+name = "catnet"
+description = "napd's host networking: bridge, TAP devices, nftables egress policy and DNS proxy"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+catnap-types.workspace = true
+hickory-proto = { version = "0.25", default-features = false, features = ["std"] }
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }

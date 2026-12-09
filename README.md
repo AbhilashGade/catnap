@@ -64,6 +64,20 @@ Guests reach the network through the host using libkrun's transparent socket
 impersonation (TSI). Publish a guest port with `-p HOST:GUEST`. Without `-p`,
 libkrun exposes every port the guest listens on.
 
+Firecracker, QEMU and Cloud Hypervisor guests get a network interface when
+napd runs with `--network`. Each VM gets an address on a host bridge, NAT, a
+DNS proxy and an egress policy:
+
+```sh
+sudo napd --network
+nap run --net --hypervisor firecracker --name web --rootfs ~/.catnap/rootfs/alpine -- wget -qO- example.com
+nap run --allow api.openai.com:443 --hypervisor firecracker --name agent --rootfs … -- ./agent
+nap run --no-egress --hypervisor firecracker --name box --rootfs … -- ./untrusted
+```
+
+VMs can't reach each other or the cloud metadata address, and can't spoof
+addresses. See [VM networking and egress control](docs/networking.md).
+
 ## Hypervisor and architecture selection
 
 libkrun remains the default on macOS and Linux x86_64/ARM64. Choose another
@@ -86,8 +100,9 @@ $nap run --name ch --hypervisor cloud-hypervisor --rootfs ~/.catnap/rootfs/alpin
 
 The image-based backends support boot, logs, agent exec, exit codes, and stop.
 They cache unmodified base images (1 GiB default LRU-style limit), avoid a
-redundant rootfs clone, and reduce serial/vsock waits to speed warm boots. They
-currently do not support hot mounts or published network ports. See
+redundant rootfs clone, and reduce serial/vsock waits to speed warm boots. With
+`napd --network` they get networking with egress control (`--net`, `--allow`,
+`--no-egress`). They don't yet support hot mounts or published ports. See
 [hypervisor requirements and limitations](docs/hypervisors.md).
 
 ## GPUs

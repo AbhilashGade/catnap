@@ -87,6 +87,17 @@ struct RunArgs {
     /// over vsock, with no GPU in the guest (firecracker, cloud-hypervisor)
     #[arg(long, value_name = "HOST:PORT", num_args = 0..=1, default_missing_value = "127.0.0.1:14833")]
     gpu_remote: Option<String>,
+    /// Give the VM a network interface on napd's bridge, with outbound access
+    /// (firecracker, qemu-riscv64, cloud-hypervisor; napd needs --network)
+    #[arg(long)]
+    net: bool,
+    /// Restrict outbound traffic to this destination (repeatable; implies --net):
+    /// api.example.com:443, *.example.com, 10.0.0.0/8:5432, 1.1.1.1:53/udp
+    #[arg(long, value_name = "DEST")]
+    allow: Vec<String>,
+    /// Network interface with no outbound access, only <vm>.catnap names (implies --net)
+    #[arg(long, conflicts_with = "allow")]
+    no_egress: bool,
     /// Publish a guest TCP port on the host (repeatable)
     #[arg(short = 'p', long = "publish", value_name = "HOST:GUEST")]
     ports: Vec<String>,
@@ -186,9 +197,27 @@ fn run(paths: &Paths, args: RunArgs) -> Result<ExitCode> {
         gpu: args.gpu,
         gpu_devices,
         gpu_remote: args.gpu_remote,
+        net: (args.net || args.no_egress || !args.allow.is_empty()).then_some({
+            catnap_types::net::NetSpec {
+                egress: if args.no_egress {
+                    catnap_types::net::Egress::Off
+                } else if args.allow.is_empty() {
+                    catnap_types::net::Egress::Open
+                } else {
+                    catnap_types::net::Egress::Restricted
+                },
+                allow: args.allow,
+                assigned: None,
+            }
+        }),
     };
     spec.validate().map_err(anyhow::Error::msg)?;
     if args.interactive {
+        if spec.net.is_some() {
+            bail!(
+                "--net, --allow and --no-egress need napd, which sets up the network; drop -i and use nap logs"
+            );
+        }
         return run_interactive(paths, &spec);
     }
     match request(
@@ -266,8 +295,8 @@ fn ps(paths: &Paths) -> Result<()> {
         bail!("unexpected response from napd");
     };
     println!(
-        "{:<20} {:<16} {:>7} {:>4} {:>7}  {:<20} COMMAND",
-        "NAME", "STATE", "PID", "CPUS", "MEMORY", "PORTS"
+        "{:<20} {:<16} {:>7} {:>4} {:>7}  {:<15} {:<20} COMMAND",
+        "NAME", "STATE", "PID", "CPUS", "MEMORY", "ADDRESS", "PORTS"
     );
     for vm in vms {
         let state = vm.state.to_string();
@@ -277,9 +306,10 @@ fn ps(paths: &Paths) -> Result<()> {
         } else {
             vm.ports.join(",")
         };
+        let ip = vm.ip.map_or_else(|| "-".to_string(), |ip| ip.to_string());
         println!(
-            "{:<20} {:<16} {:>7} {:>4} {:>6}M  {:<20} {}",
-            vm.name, state, pid, vm.cpus, vm.memory_mib, ports, vm.command
+            "{:<20} {:<16} {:>7} {:>4} {:>6}M  {:<15} {:<20} {}",
+            vm.name, state, pid, vm.cpus, vm.memory_mib, ip, ports, vm.command
         );
     }
     Ok(())

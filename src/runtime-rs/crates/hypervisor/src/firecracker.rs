@@ -6,8 +6,9 @@
 //! passthrough (upstream PR firecracker-microvm/firecracker#5870). See
 //! `docs/gpu.md` for the guest kernel and driver requirements.
 //!
-//! Networking, hot mounts, and non-default host shares are not implemented by
-//! this backend. The shim's boot inputs must be injected through `root_files`;
+//! With `VmConfig::net`, the guest's `eth0` is attached to the TAP device
+//! napd created on its bridge. Hot mounts and non-default host shares are
+//! not implemented by this backend. The shim's boot inputs must be injected through `root_files`;
 //! see [`super::process`] for the rootfs and share limitations.
 
 use std::fs;
@@ -77,6 +78,9 @@ fn run(config: &VmConfig) -> Result<()> {
         vm.guest_cid(),
     )?;
     add_vfio_devices(&mut json, &config.vfio_devices);
+    if let Some(nic) = &config.net {
+        add_network_interface(&mut json, nic);
+    }
     let config_path = vm.state_dir().join("firecracker.json");
     let bytes = serde_json::to_vec_pretty(&json).map_err(|err| {
         backend_error(
@@ -145,6 +149,15 @@ fn config_json(
             "uds_path": vsock,
         },
     }))
+}
+
+/// Attaches the guest's `eth0` to the host TAP device napd created.
+fn add_network_interface(value: &mut Value, nic: &crate::GuestNic) {
+    value["network-interfaces"] = json!([{
+        "iface_id": "eth0",
+        "guest_mac": nic.mac,
+        "host_dev_name": nic.tap,
+    }]);
 }
 
 /// Lists host PCI devices for VFIO passthrough, as `{"id", "sbdf"}` entries.
@@ -245,6 +258,22 @@ mod tests {
                 { "id": "gpu0", "sbdf": "0000:01:00.0" },
                 { "id": "gpu1", "sbdf": "0000:41:00.0" },
             ])
+        );
+    }
+
+    #[test]
+    fn network_interface_uses_napds_tap_device() {
+        let mut value = json!({});
+        add_network_interface(
+            &mut value,
+            &crate::GuestNic {
+                tap: "cn0a580002".into(),
+                mac: "02:ca:0a:58:00:02".into(),
+            },
+        );
+        assert_eq!(
+            value["network-interfaces"],
+            json!([{"iface_id": "eth0", "guest_mac": "02:ca:0a:58:00:02", "host_dev_name": "cn0a580002"}])
         );
     }
 

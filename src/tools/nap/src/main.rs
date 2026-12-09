@@ -19,7 +19,7 @@ mod mount;
 const DEFAULT_PATH: &str = "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 
 #[derive(Parser)]
-#[command(name = "nap", about = "Create and manage libkrun microVMs")]
+#[command(name = "nap", about = "Create and manage microVMs")]
 struct Cli {
     #[command(subcommand)]
     command: Cmd,
@@ -68,9 +68,25 @@ struct RunArgs {
     /// Memory in MiB
     #[arg(long, default_value_t = 512)]
     memory: u32,
-    /// VMM backend: libkrun, firecracker, qemu-riscv64, or cloud-hypervisor
+    /// VMM backend: libkrun, firecracker, qemu-riscv64, cloud-hypervisor, or
+    /// wasm-kernel (a Linux kernel compiled to WebAssembly, run by Node)
     #[arg(long, env = "CATNAP_HYPERVISOR")]
     hypervisor: Option<String>,
+    /// Shorthand for --hypervisor wasm-kernel
+    #[arg(long, conflicts_with = "hypervisor")]
+    wasm: bool,
+    /// Give the guest Vulkan on the host GPU: virtio-gpu with Venus (libkrun), or
+    /// unkernel's Vulkan driver over WebGPU (wasm-kernel)
+    #[arg(long)]
+    gpu: bool,
+    /// Pass a host PCI GPU bound to vfio-pci through to the guest, e.g. 0000:01:00.0
+    /// (firecracker, qemu-riscv64, cloud-hypervisor; repeatable)
+    #[arg(long = "gpu-device", value_name = "PCI_ADDRESS")]
+    gpu_devices: Vec<String>,
+    /// Forward the guest's CUDA calls to a SCUDA server (default 127.0.0.1:14833)
+    /// over vsock, with no GPU in the guest (firecracker, cloud-hypervisor)
+    #[arg(long, value_name = "HOST:PORT", num_args = 0..=1, default_missing_value = "127.0.0.1:14833")]
+    gpu_remote: Option<String>,
     /// Publish a guest TCP port on the host (repeatable)
     #[arg(short = 'p', long = "publish", value_name = "HOST:GUEST")]
     ports: Vec<String>,
@@ -130,6 +146,17 @@ fn run_cli() -> Result<ExitCode> {
 fn run(paths: &Paths, args: RunArgs) -> Result<ExitCode> {
     let rootfs = fs::canonicalize(&args.rootfs)
         .with_context(|| format!("rootfs {}", args.rootfs.display()))?;
+    let hypervisor = if args.wasm {
+        Some(catnap_types::WASM_KERNEL.to_string())
+    } else {
+        args.hypervisor
+    };
+    let gpu_devices = args
+        .gpu_devices
+        .iter()
+        .map(|device| catnap_types::parse_pci_address(device))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(anyhow::Error::msg)?;
     let mut env = args.env;
     if !env.iter().any(|e| e.starts_with("PATH=")) {
         env.push(DEFAULT_PATH.to_string());
@@ -149,13 +176,16 @@ fn run(paths: &Paths, args: RunArgs) -> Result<ExitCode> {
         rootfs,
         cpus: args.cpus,
         memory_mib: args.memory,
-        hypervisor: args.hypervisor,
+        hypervisor,
         exec: exec.clone(),
         args: rest.to_vec(),
         env,
         workdir: args.workdir,
         ports: args.ports,
         console_log: None,
+        gpu: args.gpu,
+        gpu_devices,
+        gpu_remote: args.gpu_remote,
     };
     spec.validate().map_err(anyhow::Error::msg)?;
     if args.interactive {

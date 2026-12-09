@@ -139,6 +139,9 @@ fn main() -> Result<()> {
         init: format!("/{AGENT_GUEST_PATH}"),
         console_log: spec.console_log.clone(),
         log_level: args.log_level,
+        gpu: spec.gpu,
+        vfio_devices: spec.gpu_devices.clone(),
+        gpu_remote: spec.gpu_remote.clone(),
     };
     let multi_tools = executable
         .with_file_name("guest-tools")

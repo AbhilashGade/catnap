@@ -11,7 +11,9 @@
 //!
 //! Its userspace vsock implementation uses Firecracker's UDS `CONNECT PORT\n`
 //! and `OK ...\n` protocol, so this backend reuses that proxy rather than host
-//! AF_VSOCK. Networking, hot mounts, and non-default shares remain unsupported.
+//! AF_VSOCK. Host PCI devices in `VmConfig::vfio_devices` are passed through
+//! with `--device path=/sys/bus/pci/devices/<address>/`. Networking, hot
+//! mounts, and non-default shares remain unsupported.
 
 use std::ffi::OsString;
 use std::os::unix::ffi::OsStrExt;
@@ -20,7 +22,7 @@ use std::process::Command;
 
 use crate::process::{
     ProcessVm, VsockTransport, backend_error, kernel_path, reject_nul, require_device,
-    require_file, resolve_executable, validate_init,
+    require_file, require_vfio_devices, resolve_executable, validate_init,
 };
 use crate::{Error, Hypervisor, Result, VmConfig};
 
@@ -70,10 +72,11 @@ fn run(config: &VmConfig) -> Result<()> {
         Path::new("/dev/kvm"),
         "Cloud Hypervisor RISC-V KVM (AIA and Smstateen host support is also required)",
     )?;
+    let vfio = require_vfio_devices(NAME, &config.vfio_devices)?;
     let cmdline = cloud_boot_args(&config.init)?;
     let vm = ProcessVm::new(config, NAME, VsockTransport::CloudHypervisor)?;
     let socket = vm.state_dir().join("cloud-hypervisor.vsock");
-    let arguments = cloud_hypervisor_arguments(
+    let mut arguments = cloud_hypervisor_arguments(
         &kernel,
         vm.image_path(),
         &cmdline,
@@ -82,6 +85,14 @@ fn run(config: &VmConfig) -> Result<()> {
         vm.guest_cid(),
         &socket,
     )?;
+    arguments.extend(vfio_arguments(&vfio)?);
+    if let Some(target) = &config.gpu_remote {
+        // Cloud Hypervisor uses Firecracker's `<socket>_<port>` naming for
+        // guest-initiated vsock connections.
+        let mut listen = socket.as_os_str().to_owned();
+        listen.push(format!("_{}", crate::GPU_REMOTE_PORT));
+        crate::gpu_remote::forward(NAME, Path::new(&listen), target)?;
+    }
     let mut command = Command::new(binary);
     command.args(arguments);
     // Cloud Hypervisor diagnostics and any supported guest console output stay
@@ -142,6 +153,22 @@ fn cloud_hypervisor_arguments(
     ])
 }
 
+/// `--device path=<sysfs dir>/` for each passed-through host PCI device.
+fn vfio_arguments(sysfs_dirs: &[std::path::PathBuf]) -> Result<Vec<OsString>> {
+    if sysfs_dirs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut arguments = vec![OsString::from("--device")];
+    for dir in sysfs_dirs {
+        reject_comma("VFIO device", dir)?;
+        let mut device = OsString::from("path=");
+        device.push(dir);
+        device.push("/");
+        arguments.push(device);
+    }
+    Ok(arguments)
+}
+
 /// Cloud Hypervisor's comma-separated `--disk` and `--vsock` grammars have no
 /// portable escaping for a literal comma. Reject such paths instead of letting
 /// the VMM interpret part of a path as another option.
@@ -198,6 +225,24 @@ mod tests {
                 "size=1024M",
                 "--vsock",
                 "cid=4321,socket=/tmp/vm/state/cloud-hypervisor.vsock",
+            ]
+        );
+    }
+
+    #[test]
+    fn vfio_devices_use_one_device_option() {
+        assert!(vfio_arguments(&[]).unwrap().is_empty());
+        let arguments = vfio_arguments(&[
+            "/sys/bus/pci/devices/0000:01:00.0".into(),
+            "/sys/bus/pci/devices/0000:02:00.0".into(),
+        ])
+        .unwrap();
+        assert_eq!(
+            strings(arguments),
+            [
+                "--device",
+                "path=/sys/bus/pci/devices/0000:01:00.0/",
+                "path=/sys/bus/pci/devices/0000:02:00.0/"
             ]
         );
     }

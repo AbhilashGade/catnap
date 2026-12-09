@@ -229,7 +229,7 @@ fn clone_tree(src: &Path, dst: &Path) -> Result<()> {
 fn uses_temporary_image_root(backend: Option<&str>) -> bool {
     matches!(
         backend,
-        Some("firecracker" | "qemu-riscv64" | "cloud-hypervisor")
+        Some("firecracker" | "qemu-riscv64" | "cloud-hypervisor" | "wasm-kernel")
     )
 }
 
@@ -482,7 +482,12 @@ mod backend_tests {
 
     #[test]
     fn only_image_backends_skip_the_private_directory_clone() {
-        for backend in ["firecracker", "qemu-riscv64", "cloud-hypervisor"] {
+        for backend in [
+            "firecracker",
+            "qemu-riscv64",
+            "cloud-hypervisor",
+            "wasm-kernel",
+        ] {
             assert!(uses_temporary_image_root(Some(backend)));
         }
         for backend in [None, Some("libkrun"), Some("unknown")] {

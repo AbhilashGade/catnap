@@ -1,5 +1,11 @@
 //! Firecracker process backend for Linux x86_64 and aarch64.
 //!
+//! Host PCI devices in `VmConfig::vfio_devices` (for example NVIDIA GPUs
+//! bound to `vfio-pci`) are passed through with Firecracker's VFIO support,
+//! which needs `--enable-pci` and a Firecracker build that includes VFIO
+//! passthrough (upstream PR firecracker-microvm/firecracker#5870). See
+//! `docs/gpu.md` for the guest kernel and driver requirements.
+//!
 //! Networking, hot mounts, and non-default host shares are not implemented by
 //! this backend. The shim's boot inputs must be injected through `root_files`;
 //! see [`super::process`] for the rootfs and share limitations.
@@ -12,7 +18,7 @@ use serde_json::{Value, json};
 
 use crate::process::{
     ProcessVm, VsockTransport, backend_error, boot_args, kernel_path, reject_nul, require_device,
-    require_file, resolve_executable,
+    require_file, require_vfio_devices, resolve_executable,
 };
 use crate::{Error, Hypervisor, Result, VmConfig};
 
@@ -56,11 +62,12 @@ fn run(config: &VmConfig) -> Result<()> {
     let kernel = kernel_path(NAME, KERNEL_ENV, architecture)?;
     require_file(NAME, "Firecracker kernel image", &kernel)?;
     require_device(NAME, Path::new("/dev/kvm"), "Firecracker KVM acceleration")?;
+    require_vfio_devices(NAME, &config.vfio_devices)?;
     let boot_args = boot_args(NAME, &config.init)?;
 
     let vm = ProcessVm::new(config, NAME, VsockTransport::Firecracker)?;
     let vsock_path = vm.state_dir().join("firecracker.vsock");
-    let json = config_json(
+    let mut json = config_json(
         &kernel,
         vm.image_path(),
         &vsock_path,
@@ -69,6 +76,7 @@ fn run(config: &VmConfig) -> Result<()> {
         config.memory_mib,
         vm.guest_cid(),
     )?;
+    add_vfio_devices(&mut json, &config.vfio_devices);
     let config_path = vm.state_dir().join("firecracker.json");
     let bytes = serde_json::to_vec_pretty(&json).map_err(|err| {
         backend_error(
@@ -86,11 +94,19 @@ fn run(config: &VmConfig) -> Result<()> {
         )
     })?;
 
+    if let Some(target) = &config.gpu_remote {
+        // Firecracker hands guest connections to host port P to `<uds_path>_P`.
+        crate::gpu_remote::forward(NAME, &gpu_remote_socket(&vsock_path), target)?;
+    }
     let mut command = Command::new(binary);
     command
         .arg("--config-file")
         .arg(config_path)
         .arg("--no-api");
+    if !config.vfio_devices.is_empty() {
+        // VFIO devices are PCI devices, so Firecracker must emulate a PCI bus.
+        command.arg("--enable-pci");
+    }
     // Firecracker's logger is deliberately not configured here: keeping its
     // stdout/stderr attached also preserves the guest serial console.
     vm.run(command, config.console_log.as_deref())
@@ -129,6 +145,25 @@ fn config_json(
             "uds_path": vsock,
         },
     }))
+}
+
+/// Lists host PCI devices for VFIO passthrough, as `{"id", "sbdf"}` entries.
+fn add_vfio_devices(value: &mut Value, devices: &[String]) {
+    if !devices.is_empty() {
+        value["vfio"] = devices
+            .iter()
+            .enumerate()
+            .map(|(i, sbdf)| json!({ "id": format!("gpu{i}"), "sbdf": sbdf }))
+            .collect();
+    }
+}
+
+/// Where Firecracker connects when the guest dials host vsock port
+/// [`crate::GPU_REMOTE_PORT`]: the vsock UDS path with `_<port>` appended.
+pub(crate) fn gpu_remote_socket(vsock_uds: &Path) -> std::path::PathBuf {
+    let mut path = vsock_uds.as_os_str().to_owned();
+    path.push(format!("_{}", crate::GPU_REMOTE_PORT));
+    path.into()
 }
 
 fn json_path(what: &'static str, path: &Path) -> Result<String> {
@@ -182,6 +217,42 @@ mod tests {
         assert_eq!(
             value["vsock"]["uds_path"],
             "/tmp/vm/state/firecracker.vsock"
+        );
+    }
+
+    #[test]
+    fn json_lists_vfio_devices_only_when_requested() {
+        let mut value = config_json(
+            Path::new("vmlinux"),
+            Path::new("image"),
+            Path::new("vsock"),
+            "init=/catnap-agent",
+            1,
+            128,
+            3,
+        )
+        .unwrap();
+        add_vfio_devices(&mut value, &[]);
+        assert!(value.get("vfio").is_none());
+
+        add_vfio_devices(
+            &mut value,
+            &["0000:01:00.0".to_string(), "0000:41:00.0".to_string()],
+        );
+        assert_eq!(
+            value["vfio"],
+            json!([
+                { "id": "gpu0", "sbdf": "0000:01:00.0" },
+                { "id": "gpu1", "sbdf": "0000:41:00.0" },
+            ])
+        );
+    }
+
+    #[test]
+    fn gpu_remote_socket_follows_the_guest_initiated_naming() {
+        assert_eq!(
+            gpu_remote_socket(Path::new("/tmp/vm/state/firecracker.vsock")),
+            PathBuf::from("/tmp/vm/state/firecracker.vsock_14833")
         );
     }
 

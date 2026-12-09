@@ -3,7 +3,9 @@
 //! TCG permits running the RISC-V guest on non-RISC-V Linux hosts. KVM is
 //! selected automatically only on a riscv64 host with `/dev/kvm`. This backend
 //! uses host AF_VSOCK through vhost-vsock and does not configure a guest NIC,
-//! so TCP port mappings and non-default host shares are rejected.
+//! so TCP port mappings and non-default host shares are rejected. Host PCI
+//! devices in `VmConfig::vfio_devices` become `vfio-pci` devices on the virt
+//! machine's PCIe bus; that needs KVM, so in practice a riscv64 host.
 
 use std::ffi::{OsStr, OsString};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
@@ -12,7 +14,7 @@ use std::process::Command;
 
 use crate::process::{
     ProcessVm, VsockTransport, backend_error, boot_args, kernel_path, reject_nul, require_device,
-    require_file, resolve_executable,
+    require_file, require_vfio_devices, resolve_executable,
 };
 use crate::{Error, Hypervisor, Result, VmConfig};
 
@@ -68,9 +70,18 @@ fn run(config: &VmConfig) -> Result<()> {
         Path::new("/dev/kvm").exists(),
         accel_override.as_deref(),
     )?;
+    if !config.vfio_devices.is_empty() && accel != "kvm" {
+        return Err(Error::Unsupported {
+            backend: NAME,
+            feature: format!(
+                "VFIO passthrough with the {accel} accelerator; it requires KVM (a riscv64 host)"
+            ),
+        });
+    }
+    require_vfio_devices(NAME, &config.vfio_devices)?;
     let boot_args = boot_args(NAME, &config.init)?;
     let vm = ProcessVm::new(config, NAME, VsockTransport::Qemu)?;
-    let arguments = qemu_arguments(
+    let mut arguments = qemu_arguments(
         &kernel,
         vm.image_path(),
         &boot_args,
@@ -79,6 +90,7 @@ fn run(config: &VmConfig) -> Result<()> {
         vm.guest_cid(),
         &accel,
     )?;
+    arguments.extend(vfio_arguments(&config.vfio_devices));
     let mut command = Command::new(binary);
     command.args(arguments);
     vm.run(command, config.console_log.as_deref())
@@ -158,6 +170,19 @@ fn qemu_arguments(
     ])
 }
 
+/// `-device vfio-pci,host=...` for each passed-through host PCI device.
+fn vfio_arguments(devices: &[String]) -> Vec<OsString> {
+    devices
+        .iter()
+        .flat_map(|sbdf| {
+            [
+                OsString::from("-device"),
+                OsString::from(format!("vfio-pci,host={sbdf}")),
+            ]
+        })
+        .collect()
+}
+
 /// QEMU's legacy option parser uses a doubled comma to represent a literal
 /// comma in a value. Keep the value as raw Unix bytes so non-UTF-8 paths are
 /// not silently changed.
@@ -222,6 +247,23 @@ mod tests {
                 "none",
                 "-accel",
                 "tcg",
+            ]
+        );
+    }
+
+    #[test]
+    fn vfio_devices_become_vfio_pci_devices() {
+        assert!(vfio_arguments(&[]).is_empty());
+        assert_eq!(
+            strings(vfio_arguments(&[
+                "0000:01:00.0".to_string(),
+                "0000:01:00.1".to_string()
+            ])),
+            [
+                "-device",
+                "vfio-pci,host=0000:01:00.0",
+                "-device",
+                "vfio-pci,host=0000:01:00.1"
             ]
         );
     }

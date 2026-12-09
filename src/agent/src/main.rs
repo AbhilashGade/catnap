@@ -22,6 +22,7 @@ use std::time::Duration;
 use serde::Deserialize;
 
 mod exec;
+mod gpu_remote;
 mod remote;
 
 const SHARE_TAG: &str = "catnap";
@@ -40,6 +41,9 @@ struct Spec {
     env: Vec<String>,
     #[serde(default)]
     workdir: Option<String>,
+    /// Set by `nap run --gpu-remote`: relay SCUDA connections to the host.
+    #[serde(default)]
+    gpu_remote: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -97,6 +101,54 @@ fn check_ret(ret: i32) -> io::Result<()> {
         Err(io::Error::last_os_error())
     } else {
         Ok(())
+    }
+}
+
+/// When the kernel starts the agent directly as init (Firecracker, QEMU and
+/// Cloud Hypervisor), nothing has mounted /proc, /sys or /dev yet; GPU drivers
+/// and tools such as nvidia-smi need all three. libkrun's init.krun already
+/// mounts them, so only missing ones are mounted.
+fn mount_kernel_filesystems() {
+    for (source, target, fstype) in [
+        (c"proc", "/proc", c"proc"),
+        (c"sysfs", "/sys", c"sysfs"),
+        (c"devtmpfs", "/dev", c"devtmpfs"),
+    ] {
+        if is_mount_point(target) {
+            continue;
+        }
+        let _ = fs::create_dir_all(target);
+        let Ok(c_target) = CString::new(target) else {
+            continue;
+        };
+        // SAFETY: all pointers are valid C strings that outlive the call; data may be NULL.
+        let ret = unsafe {
+            libc::mount(
+                source.as_ptr(),
+                c_target.as_ptr(),
+                fstype.as_ptr(),
+                0,
+                std::ptr::null(),
+            )
+        };
+        if ret < 0 {
+            eprintln!(
+                "catnap-agent: mounting {target}: {}",
+                io::Error::last_os_error()
+            );
+        }
+    }
+}
+
+/// A directory is a mount point when it is on a different device than its parent.
+fn is_mount_point(path: &str) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let parent = std::path::Path::new(path)
+        .parent()
+        .unwrap_or(std::path::Path::new("/"));
+    match (fs::metadata(path), fs::metadata(parent)) {
+        (Ok(dir), Ok(parent)) => dir.dev() != parent.dev(),
+        _ => false,
     }
 }
 
@@ -244,6 +296,7 @@ mod tests {
 /// Errors carry init.krun's exit codes: 125 setup failed, 126 cannot execute, 127 not found.
 fn run() -> Result<i32, (i32, String)> {
     let setup = |msg: String| (125, msg);
+    mount_kernel_filesystems();
     mount_share().map_err(|e| setup(format!("mounting {SHARE_TAG} at {SHARE_DIR}: {e}")))?;
     let raw = fs::read(format!("{SHARE_DIR}/spec.json"))
         .map_err(|e| setup(format!("reading spec.json: {e}")))?;
@@ -251,6 +304,11 @@ fn run() -> Result<i32, (i32, String)> {
         serde_json::from_slice(&raw).map_err(|e| setup(format!("parsing spec.json: {e}")))?;
     let listener =
         vsock_listen(AGENT_PORT).map_err(|e| setup(format!("vsock port {AGENT_PORT}: {e}")))?;
+    if spec.gpu_remote.is_some()
+        && let Err(err) = gpu_remote::start()
+    {
+        eprintln!("catnap-agent: GPU remoting unavailable: {err}");
+    }
 
     let mut cmd = Command::new(&spec.exec);
     cmd.args(&spec.args).env_clear();
@@ -276,6 +334,7 @@ fn run() -> Result<i32, (i32, String)> {
             cmd.env(key, value);
         }
     }
+    gpu_remote::apply_env(&mut cmd, &spec.env);
     if let Some(dir) = &spec.workdir {
         cmd.current_dir(dir);
     }

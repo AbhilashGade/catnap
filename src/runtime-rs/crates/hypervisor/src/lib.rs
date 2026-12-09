@@ -10,6 +10,12 @@
 //! | `firecracker` | Linux (KVM) | Host x86_64/aarch64 | ext4 image root, vsock proxy |
 //! | `qemu-riscv64` | Linux (KVM or TCG) | riscv64 | ext4 image root, vsock proxy |
 //! | `cloud-hypervisor` | riscv64 Linux (KVM, experimental) | riscv64 | AIA + Smstateen required |
+//! | `wasm-kernel` | Linux (no KVM needed) | aarch64, emulated | Linux compiled to WebAssembly (unkernel), run by Node |
+//!
+//! GPUs: [`VmConfig::gpu`] adds a virtio-gpu device with Venus (Vulkan) on
+//! libkrun, and [`VmConfig::vfio_devices`] passes host PCI devices (such as
+//! NVIDIA GPUs bound to `vfio-pci`) through on Firecracker, QEMU and Cloud
+//! Hypervisor. Backends reject what they cannot do instead of ignoring it.
 //!
 //! Windows has no backend yet, so [`backend`] returns [`Error::NoBackend`] there.
 
@@ -23,6 +29,8 @@ mod cloud_hypervisor;
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 mod firecracker;
+#[cfg(target_os = "linux")]
+mod gpu_remote;
 #[cfg(target_os = "linux")]
 mod image_cache;
 #[cfg(all(
@@ -40,6 +48,8 @@ mod libkrun;
 mod process;
 #[cfg(target_os = "linux")]
 mod qemu_riscv64;
+#[cfg(target_os = "linux")]
+mod wasm_kernel;
 
 #[cfg(all(target_os = "linux", target_arch = "riscv64"))]
 pub use cloud_hypervisor::CloudHypervisor;
@@ -61,6 +71,8 @@ pub use firecracker::Firecracker;
 pub use libkrun::Libkrun;
 #[cfg(target_os = "linux")]
 pub use qemu_riscv64::QemuRiscv64;
+#[cfg(target_os = "linux")]
+pub use wasm_kernel::WasmKernel;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -97,6 +109,7 @@ pub enum Error {
 pub type Result<T> = std::result::Result<T, Error>;
 
 /// A file added to the guest root filesystem without changing the host rootfs directory.
+#[derive(Clone)]
 pub struct GuestFile {
     /// Path relative to the guest `/`.
     pub path: String,
@@ -107,6 +120,7 @@ pub struct GuestFile {
 }
 
 /// A host directory shared with the guest, mounted there by `tag`.
+#[derive(Clone)]
 pub struct Share {
     pub tag: String,
     pub host_dir: PathBuf,
@@ -114,12 +128,14 @@ pub struct Share {
 }
 
 /// A guest vsock port the guest listens on, exposed as a Unix socket on the host.
+#[derive(Clone)]
 pub struct VsockListener {
     pub port: u32,
     pub host_socket: PathBuf,
 }
 
 /// Everything a backend needs to boot one microVM.
+#[derive(Clone)]
 pub struct VmConfig {
     pub cpus: u8,
     pub memory_mib: u32,
@@ -136,7 +152,18 @@ pub struct VmConfig {
     pub console_log: Option<PathBuf>,
     /// Backend log verbosity, 0 (off) to 5 (trace).
     pub log_level: u32,
+    /// Add a virtio-gpu device with Venus (Vulkan) backed by the host GPU.
+    pub gpu: bool,
+    /// Host PCI devices, as full `DDDD:BB:DD.F` addresses, passed through with
+    /// VFIO. Each must already be bound to a VFIO driver on the host.
+    pub vfio_devices: Vec<String>,
+    /// TCP address of a SCUDA server. Guest connections to host vsock port
+    /// [`GPU_REMOTE_PORT`] are forwarded to it.
+    pub gpu_remote: Option<String>,
 }
+
+/// Vsock port the guest agent's SCUDA relay connects to on the host (CID 2).
+pub const GPU_REMOTE_PORT: u32 = 14833;
 
 pub trait Hypervisor {
     fn name(&self) -> &'static str;
@@ -161,16 +188,16 @@ pub fn available() -> &'static [&'static str] {
         target_os = "linux",
         any(target_arch = "x86_64", target_arch = "aarch64")
     )) {
-        &["libkrun", "firecracker", "qemu-riscv64"]
+        &["libkrun", "firecracker", "qemu-riscv64", "wasm-kernel"]
     } else if cfg!(all(
         target_os = "linux",
         any(target_arch = "x86_64", target_arch = "aarch64")
     )) {
-        &["firecracker", "qemu-riscv64"]
+        &["firecracker", "qemu-riscv64", "wasm-kernel"]
     } else if cfg!(all(target_os = "linux", target_arch = "riscv64")) {
-        &["qemu-riscv64", "cloud-hypervisor"]
+        &["qemu-riscv64", "cloud-hypervisor", "wasm-kernel"]
     } else if cfg!(target_os = "linux") {
-        &["qemu-riscv64"]
+        &["qemu-riscv64", "wasm-kernel"]
     } else {
         &[]
     }
@@ -210,6 +237,10 @@ pub fn backend(name: Option<&str>) -> Result<Box<dyn Hypervisor>> {
     #[cfg(target_os = "linux")]
     if name == "qemu-riscv64" {
         return Ok(Box::new(QemuRiscv64));
+    }
+    #[cfg(target_os = "linux")]
+    if name == "wasm-kernel" {
+        return Ok(Box::new(WasmKernel));
     }
     #[cfg(all(target_os = "linux", target_arch = "riscv64"))]
     if name == "cloud-hypervisor" {

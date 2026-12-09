@@ -49,6 +49,8 @@ pub(super) enum VsockTransport {
     CloudHypervisor,
     /// A host `AF_VSOCK` connection to QEMU's vhost-vsock device.
     Qemu,
+    /// The wasm-kernel launcher's Firecracker-compatible UDS.
+    WasmKernel,
 }
 
 /// Owns every resource that must remain alive until the VMM process exits.
@@ -279,6 +281,19 @@ impl ProcessVm {
 }
 
 fn validate_config(config: &VmConfig, backend: &'static str) -> Result<()> {
+    if config.gpu && backend != "wasm-kernel" {
+        return Err(Error::Unsupported {
+            backend,
+            feature: "virtio-gpu (--gpu, libkrun only); pass a host GPU through with --gpu-device"
+                .to_string(),
+        });
+    }
+    if config.gpu_remote.is_some() && !matches!(backend, "firecracker" | "cloud-hypervisor") {
+        return Err(Error::Unsupported {
+            backend,
+            feature: "GPU remoting (--gpu-remote); use firecracker or cloud-hypervisor".to_string(),
+        });
+    }
     if !config.ports.is_empty() {
         return Err(Error::Unsupported {
             backend,
@@ -307,6 +322,78 @@ fn validate_config(config: &VmConfig, backend: &'static str) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Checks that every device in `devices` (full `DDDD:BB:DD.F` addresses) can
+/// be handed to a VMM with VFIO: the VFIO container exists, the device is bound
+/// to a VFIO driver, and its IOMMU group node is present. Returns the sysfs
+/// directory of each device.
+pub(super) fn require_vfio_devices(
+    backend: &'static str,
+    devices: &[String],
+) -> Result<Vec<PathBuf>> {
+    if devices.is_empty() {
+        return Ok(Vec::new());
+    }
+    require_device(
+        backend,
+        Path::new("/dev/vfio/vfio"),
+        "VFIO device passthrough",
+    )?;
+    devices
+        .iter()
+        .map(|device| {
+            check_vfio_device(
+                backend,
+                Path::new("/sys/bus/pci/devices"),
+                Path::new("/dev/vfio"),
+                device,
+            )
+        })
+        .collect()
+}
+
+fn check_vfio_device(
+    backend: &'static str,
+    sysfs_devices: &Path,
+    dev_vfio: &Path,
+    device: &str,
+) -> Result<PathBuf> {
+    let unsupported = |feature: String| Error::Unsupported { backend, feature };
+    let dir = sysfs_devices.join(device);
+    if !dir.is_dir() {
+        return Err(unsupported(format!(
+            "PCI device {device}: not present on this host (check lspci -D)"
+        )));
+    }
+    let driver = fs::read_link(dir.join("driver"))
+        .ok()
+        .and_then(|link| link.file_name().map(|n| n.to_string_lossy().into_owned()));
+    match driver.as_deref() {
+        Some(name) if name.contains("vfio") => {}
+        other => {
+            return Err(unsupported(format!(
+                "PCI device {device}: bound to {}, not vfio-pci; unbind it from the host driver and bind it to vfio-pci first (see docs/gpu.md)",
+                other.map_or_else(|| "no driver".to_string(), |n| format!("driver {n}"))
+            )));
+        }
+    }
+    let group = fs::read_link(dir.join("iommu_group"))
+        .ok()
+        .and_then(|link| link.file_name().map(|n| n.to_owned()))
+        .ok_or_else(|| {
+            unsupported(format!(
+                "PCI device {device}: no IOMMU group; enable the IOMMU (intel_iommu=on or amd_iommu=on)"
+            ))
+        })?;
+    let node = dev_vfio.join(&group);
+    if !node.exists() {
+        return Err(unsupported(format!(
+            "PCI device {device}: {} is missing",
+            node.display()
+        )));
+    }
+    Ok(dir)
 }
 
 /// Resolves a VMM executable, honoring a path override or searching `PATH` for
@@ -803,10 +890,13 @@ impl Proxy {
             ));
         }
         let target = match transport {
-            VsockTransport::Firecracker | VsockTransport::CloudHypervisor => {
+            VsockTransport::Firecracker
+            | VsockTransport::CloudHypervisor
+            | VsockTransport::WasmKernel => {
                 let socket_name = match transport {
                     VsockTransport::Firecracker => "firecracker.vsock",
                     VsockTransport::CloudHypervisor => "cloud-hypervisor.vsock",
+                    VsockTransport::WasmKernel => "wasm-kernel.vsock",
                     VsockTransport::Qemu => unreachable!(),
                 };
                 RemoteTarget::Firecracker {
@@ -1304,7 +1394,63 @@ mod tests {
             console_log: None,
             init: "/catnap-agent".to_string(),
             log_level: 0,
+            gpu: false,
+            vfio_devices: Vec::new(),
+            gpu_remote: None,
         }
+    }
+
+    #[test]
+    fn virtio_gpu_is_rejected_by_process_backends() {
+        let mut config = config();
+        config.gpu = true;
+        assert!(matches!(
+            validate_config(&config, BACKEND),
+            Err(Error::Unsupported { .. })
+        ));
+    }
+
+    #[test]
+    fn vfio_checks_driver_and_iommu_group() {
+        let root = tempfile::tempdir().unwrap();
+        let sys = root.path().join("sys");
+        let dev = root.path().join("dev");
+        let drivers = root.path().join("drivers");
+        let groups = root.path().join("groups");
+        for dir in [
+            &sys,
+            &dev,
+            &drivers.join("vfio-pci"),
+            &drivers.join("nvidia"),
+            &groups.join("42"),
+        ] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        let gpu = sys.join("0000:01:00.0");
+        fs::create_dir(&gpu).unwrap();
+
+        let missing = check_vfio_device(BACKEND, &sys, &dev, "0000:02:00.0").unwrap_err();
+        assert!(missing.to_string().contains("not present"), "{missing}");
+
+        std::os::unix::fs::symlink(drivers.join("nvidia"), gpu.join("driver")).unwrap();
+        let host_driver = check_vfio_device(BACKEND, &sys, &dev, "0000:01:00.0").unwrap_err();
+        assert!(
+            host_driver.to_string().contains("driver nvidia"),
+            "{host_driver}"
+        );
+
+        fs::remove_file(gpu.join("driver")).unwrap();
+        std::os::unix::fs::symlink(drivers.join("vfio-pci"), gpu.join("driver")).unwrap();
+        let no_group = check_vfio_device(BACKEND, &sys, &dev, "0000:01:00.0").unwrap_err();
+        assert!(no_group.to_string().contains("IOMMU"), "{no_group}");
+
+        std::os::unix::fs::symlink(groups.join("42"), gpu.join("iommu_group")).unwrap();
+        assert!(check_vfio_device(BACKEND, &sys, &dev, "0000:01:00.0").is_err());
+        fs::write(dev.join("42"), b"").unwrap();
+        assert_eq!(
+            check_vfio_device(BACKEND, &sys, &dev, "0000:01:00.0").unwrap(),
+            gpu
+        );
     }
 
     #[test]

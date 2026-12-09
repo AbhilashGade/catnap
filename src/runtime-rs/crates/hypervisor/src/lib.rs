@@ -23,6 +23,8 @@ mod cloud_hypervisor;
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 mod firecracker;
+#[cfg(target_os = "linux")]
+mod image_cache;
 #[cfg(all(
     feature = "libkrun",
     any(

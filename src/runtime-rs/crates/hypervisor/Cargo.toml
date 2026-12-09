@@ -21,6 +21,7 @@ krun-ffi = { workspace = true, optional = true }
 [target.'cfg(target_os = "linux")'.dependencies]
 libc.workspace = true
 serde_json.workspace = true
+sha2 = "0.10"
 tempfile = "3.20"
 
 # libkrun uses libc for its macOS shutdown event handler too.

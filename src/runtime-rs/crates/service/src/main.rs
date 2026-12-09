@@ -223,6 +223,16 @@ fn clone_tree(src: &Path, dst: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Image-based backends only read the source directory while building their
+/// temporary disk, so cloning it per VM would be wasted work. libkrun retains
+/// its persistent per-VM copy-on-write directory root.
+fn uses_temporary_image_root(backend: Option<&str>) -> bool {
+    matches!(
+        backend,
+        Some("firecracker" | "qemu-riscv64" | "cloud-hypervisor")
+    )
+}
+
 /// Asks the guest agent (vsock port 1024, exposed as `agent.sock`) to stop the workload.
 async fn request_agent_shutdown(socket: &Path) -> Result<()> {
     let attempt = async {
@@ -278,13 +288,15 @@ impl Daemon {
         }
         let dir = self.paths.vm_dir(&spec.name);
         create_private_dir(&dir)?;
-        create_private_dir(&self.paths.roots_dir())?;
-        let root = self.paths.vm_root(&spec.name);
-        if !root.exists() {
-            clone_tree(&spec.rootfs, &root)?;
-            info!(name = %spec.name, base = %spec.rootfs.display(), "cloned rootfs");
+        if !uses_temporary_image_root(spec.hypervisor.as_deref()) {
+            create_private_dir(&self.paths.roots_dir())?;
+            let root = self.paths.vm_root(&spec.name);
+            if !root.exists() {
+                clone_tree(&spec.rootfs, &root)?;
+                info!(name = %spec.name, base = %spec.rootfs.display(), "cloned rootfs");
+            }
+            spec.rootfs = root;
         }
-        spec.rootfs = root;
         let console_log = self.paths.console_log(&spec.name);
         File::create(&console_log)
             .with_context(|| format!("creating {}", console_log.display()))?;
@@ -461,5 +473,20 @@ impl Daemon {
         warn!("microVMs still running after 10s, killing them");
         self.signal_active(libc::SIGKILL).await;
         tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+}
+
+#[cfg(test)]
+mod backend_tests {
+    use super::uses_temporary_image_root;
+
+    #[test]
+    fn only_image_backends_skip_the_private_directory_clone() {
+        for backend in ["firecracker", "qemu-riscv64", "cloud-hypervisor"] {
+            assert!(uses_temporary_image_root(Some(backend)));
+        }
+        for backend in [None, Some("libkrun"), Some("unknown")] {
+            assert!(!uses_temporary_image_root(backend));
+        }
     }
 }

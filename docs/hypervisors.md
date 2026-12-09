@@ -19,15 +19,31 @@ option. None of the process-based backends is available on Windows.
 
 Firecracker, QEMU, and Cloud Hypervisor need:
 
-- `cp` and `mkfs.ext4` (normally from e2fsprogs) on the host;
+- `cp`, `mkfs.ext4`, and `debugfs` (normally from e2fsprogs) on the host;
 - an uncompressed guest kernel with serial console, ext4, virtio-block, and
   virtio-vsock support;
 - a rootfs directory and workload binaries built for the guest architecture.
 
-The shim copies the rootfs without modifying it, injects the matching static
-`catnap-agent` and `spec.json`, and creates a temporary sparse ext4 image.
-Changes to that image are discarded when the VM exits. This differs from
-libkrun's persistent per-VM directory root.
+The shim creates a temporary sparse ext4 image without modifying the source
+rootfs, then injects the matching static `catnap-agent` and `spec.json` with
+`debugfs`. Changes to that per-VM image are discarded when the VM exits. This
+differs from libkrun's persistent per-VM directory root.
+
+Unmodified base images are cached by a SHA-256 fingerprint of the source tree's
+paths, types, modes, owners, sizes, timestamps, and symlink targets. A cache hit
+uses a reflink-capable sparse copy when the filesystem supports it and applies
+only the guest-specific files. Source changes during a build invalidate that
+build. If cache preparation fails, the shim falls back to the original full
+copy-and-format path.
+
+- `CATNAP_IMAGE_CACHE` overrides the cache directory. The default is
+  `$CATNAP_HOME/image-cache`, or `~/.catnap/image-cache`.
+- `CATNAP_IMAGE_CACHE_MAX_BYTES` sets the logical cache limit (default 1 GiB).
+  Older entries are pruned, and cache hits refresh their timestamps.
+- The kernel boots with `quiet`; workload console output remains available.
+  `panic=-1` avoids a one-second reboot delay after PID 1 exits.
+- The guest agent flushes its real exit code into the per-VM image, and the shim
+  reads it after the VMM exits rather than returning Firecracker/QEMU's status.
 
 Build all guest agents and indexers with `make build`. ARM64 and x86_64 use
 Rust's bundled `rust-lld`; RISC-V static linking additionally requires Zig on

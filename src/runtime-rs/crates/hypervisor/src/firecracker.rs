@@ -155,7 +155,7 @@ mod tests {
             Path::new("/opt/catnap/kernels/x86_64/vmlinux"),
             Path::new("/tmp/vm/rootfs.ext4"),
             Path::new("/tmp/vm/state/firecracker.vsock"),
-            "console=ttyS0 reboot=k panic=1 root=/dev/vda rw rootfstype=ext4 init=/custom-agent",
+            "console=ttyS0 reboot=k panic=-1 quiet root=/dev/vda rw rootfstype=ext4 init=/custom-agent",
             3,
             768,
             4242,
@@ -168,7 +168,7 @@ mod tests {
         );
         assert_eq!(
             value["boot-source"]["boot_args"],
-            "console=ttyS0 reboot=k panic=1 root=/dev/vda rw rootfstype=ext4 init=/custom-agent"
+            "console=ttyS0 reboot=k panic=-1 quiet root=/dev/vda rw rootfstype=ext4 init=/custom-agent"
         );
         assert_eq!(value["drives"].as_array().unwrap().len(), 1);
         assert_eq!(value["drives"][0]["drive_id"], "rootfs");

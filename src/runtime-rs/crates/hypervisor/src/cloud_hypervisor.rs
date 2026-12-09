@@ -92,7 +92,7 @@ fn run(config: &VmConfig) -> Result<()> {
 fn cloud_boot_args(init: &str) -> Result<String> {
     validate_init(NAME, init)?;
     Ok(format!(
-        "console=hvc0 reboot=k panic=1 root=/dev/vda rw rootfstype=ext4 init={init}"
+        "console=hvc0 reboot=k panic=-1 quiet root=/dev/vda rw rootfstype=ext4 init={init}"
     ))
 }
 
@@ -176,7 +176,7 @@ mod tests {
         let arguments = cloud_hypervisor_arguments(
             Path::new("/opt/catnap/kernels/riscv64/vmlinux"),
             Path::new("/tmp/vm/rootfs.ext4"),
-            "console=hvc0 reboot=k panic=1 root=/dev/vda rw rootfstype=ext4 init=/custom-agent",
+            "console=hvc0 reboot=k panic=-1 quiet root=/dev/vda rw rootfstype=ext4 init=/custom-agent",
             2,
             1024,
             4321,
@@ -191,7 +191,7 @@ mod tests {
                 "--disk",
                 "path=/tmp/vm/rootfs.ext4,image_type=raw",
                 "--cmdline",
-                "console=hvc0 reboot=k panic=1 root=/dev/vda rw rootfstype=ext4 init=/custom-agent",
+                "console=hvc0 reboot=k panic=-1 quiet root=/dev/vda rw rootfstype=ext4 init=/custom-agent",
                 "--cpus",
                 "boot=2",
                 "--memory",
@@ -206,7 +206,7 @@ mod tests {
     fn riscv_cmdline_uses_hvc0_and_validates_init() {
         assert_eq!(
             cloud_boot_args("/catnap-agent").unwrap(),
-            "console=hvc0 reboot=k panic=1 root=/dev/vda rw rootfstype=ext4 init=/catnap-agent"
+            "console=hvc0 reboot=k panic=-1 quiet root=/dev/vda rw rootfstype=ext4 init=/catnap-agent"
         );
         assert!(cloud_boot_args("relative-agent").is_err());
         assert!(cloud_boot_args("/bad agent").is_err());

@@ -20,9 +20,12 @@ pub const METADATA: Ipv4Addr = Ipv4Addr::new(169, 254, 169, 254);
 /// per port, because nftables sets with timeouts can't hold ranges.
 pub const MAX_DOMAIN_PORTS: u32 = 64;
 
-/// The base tables, replacing any left over from a previous napd.
-pub fn base_ruleset(bridge: &str, subnet: Subnet) -> String {
-    let gw = subnet.gateway();
+/// The base tables, replacing any left over from a previous napd. `local`
+/// is this node's VM subnet (its first address is the gateway); `routed` is
+/// the range that stays on the bridge without NAT (the overlay in a mesh).
+pub fn base_ruleset(bridge: &str, local: Subnet, routed: Subnet) -> String {
+    let gw = local.gateway();
+    let subnet = routed;
     format!(
         r#"table inet catnap
 delete table inet catnap
@@ -38,6 +41,11 @@ table inet catnap {{
     }}
     chain forward {{
         type filter hook forward priority filter; policy accept;
+        # Frames switched between bridge ports also come through here when
+        # br_netfilter is loaded (as on most Docker or Kubernetes hosts). The
+        # bridge table decides those; routing back onto the bridge is
+        # stopped in its input chain.
+        iifname "{bridge}" oifname "{bridge}" accept
         oifname "{bridge}" ct state established,related accept
         oifname "{bridge}" drop
         iifname "{bridge}" ct state established,related accept
@@ -58,9 +66,75 @@ table bridge catnap {{
         type filter hook prerouting priority filter; policy accept;
         iifname vmap @port_policy
     }}
+    chain input {{
+        type filter hook input priority filter; policy accept;
+        # A VM may talk to the gateway, and through it to the outside, but
+        # not route through it to another VM: that would skip vm_forward.
+        iifname "{PORT_PREFIX}*" ip daddr {subnet} ip daddr != {gw} drop
+    }}
+    chain forward {{
+        type filter hook forward priority filter; policy accept;
+        iifname "{PORT_PREFIX}*" jump vm_forward
+        oifname "{PORT_PREFIX}*" jump vm_forward
+    }}
+    chain vm_forward {{
+        ether type arp accept
+        drop
+    }}
 }}
 "#
     )
+}
+
+/// Every bridge port catnap creates (VM TAP devices, the VXLAN device) starts
+/// with this, which is how the bridge rules leave other bridges alone.
+pub const PORT_PREFIX: &str = "cn";
+
+/// nftables set name for a group (names may contain characters sets can't).
+pub fn group_set(group: &str) -> String {
+    let mut hash: u32 = 0x811c_9dc5;
+    for b in group.bytes() {
+        hash = (hash ^ u32::from(b)).wrapping_mul(0x0100_0193);
+    }
+    format!("g{hash:08x}")
+}
+
+/// Rebuilds the bridge's VM-to-VM policy: frames between VMs (local, or
+/// across the overlay) pass only when both addresses share a group; ARP
+/// passes (anti-spoofing already pins each VM's ARP source); everything else
+/// is dropped. Sets for groups in `previous` that are gone are deleted.
+pub fn group_policy(
+    groups: &std::collections::BTreeMap<String, std::collections::BTreeSet<Ipv4Addr>>,
+    previous: &std::collections::BTreeSet<String>,
+) -> (String, std::collections::BTreeSet<String>) {
+    let mut b = String::new();
+    let mut current = std::collections::BTreeSet::new();
+    let _ = writeln!(b, "flush chain bridge catnap vm_forward");
+    let _ = writeln!(b, "add rule bridge catnap vm_forward ether type arp accept");
+    for (group, members) in groups {
+        if members.len() < 2 {
+            continue;
+        }
+        let set = group_set(group);
+        let _ = writeln!(b, "add set bridge catnap {set} {{ type ipv4_addr; }}");
+        let _ = writeln!(b, "flush set bridge catnap {set}");
+        let list: Vec<String> = members.iter().map(ToString::to_string).collect();
+        let _ = writeln!(
+            b,
+            "add element bridge catnap {set} {{ {} }}",
+            list.join(", ")
+        );
+        let _ = writeln!(
+            b,
+            "add rule bridge catnap vm_forward ip saddr @{set} ip daddr @{set} accept"
+        );
+        current.insert(set);
+    }
+    let _ = writeln!(b, "add rule bridge catnap vm_forward drop");
+    for gone in previous.difference(&current) {
+        let _ = writeln!(b, "delete set bridge catnap {gone}");
+    }
+    (b, current)
 }
 
 /// Elements of a VM's static allow sets, from its CIDR entries.
@@ -251,7 +325,8 @@ mod tests {
 
     #[test]
     fn base_ruleset_scopes_everything_to_the_bridge() {
-        let text = base_ruleset("catnap0", Subnet::parse("10.88.0.0/24").unwrap());
+        let subnet = Subnet::parse("10.88.0.0/24").unwrap();
+        let text = base_ruleset("catnap0", subnet, subnet);
         assert!(text.contains("delete table inet catnap"));
         assert!(text.contains("ip daddr 10.88.0.1 udp dport 53 accept"));
         assert!(text.contains("ip daddr 169.254.169.254 drop"));
@@ -259,6 +334,44 @@ mod tests {
             "ip saddr 10.88.0.0/24 ip daddr != 10.88.0.0/24 oifname != \"catnap0\" masquerade"
         ));
         assert!(text.contains("iifname vmap @port_policy"));
+        assert!(text.contains("iifname \"cn*\" jump vm_forward"));
+    }
+
+    #[test]
+    fn mesh_nat_excludes_the_whole_overlay() {
+        let text = base_ruleset(
+            "catnap0",
+            Subnet::parse("10.88.3.0/24").unwrap(),
+            Subnet::parse("10.88.0.0/16").unwrap(),
+        );
+        assert!(text.contains("ip daddr 10.88.3.1 udp dport 53 accept"));
+        assert!(text.contains("ip saddr 10.88.0.0/16 ip daddr != 10.88.0.0/16"));
+    }
+
+    #[test]
+    fn group_policy_allows_only_shared_groups() {
+        use std::collections::{BTreeMap, BTreeSet};
+        let a = Ipv4Addr::new(10, 88, 1, 2);
+        let b = Ipv4Addr::new(10, 88, 2, 2);
+        let groups = BTreeMap::from([
+            ("web".to_string(), BTreeSet::from([a, b])),
+            ("lonely".to_string(), BTreeSet::from([a])),
+        ]);
+        let old = BTreeSet::from(["gdeadbeef".to_string()]);
+        let (text, current) = group_policy(&groups, &old);
+        let web = group_set("web");
+        assert_eq!(current, BTreeSet::from([web.clone()]));
+        assert!(text.contains(&format!(
+            "add element bridge catnap {web} {{ 10.88.1.2, 10.88.2.2 }}"
+        )));
+        assert!(text.contains(&format!("ip saddr @{web} ip daddr @{web} accept")));
+        assert!(!text.contains(&group_set("lonely")));
+        assert!(
+            text.trim_end()
+                .ends_with("delete set bridge catnap gdeadbeef")
+        );
+        let drop_at = text.find("add rule bridge catnap vm_forward drop").unwrap();
+        assert!(drop_at > text.find(&format!("ip saddr @{web}")).unwrap());
     }
 
     #[test]

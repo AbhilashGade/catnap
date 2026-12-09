@@ -1,0 +1,184 @@
+#!/bin/sh
+# End-to-end test of napd --mesh without KVM: three network namespaces play
+# three hosts on one underlay, each running napd with its own certificate.
+# Needs what run.sh needs, plus `wg` and a WireGuard implementation: the
+# kernel module, or a userspace one given as WG_USERSPACE, e.g.
+#
+#   sudo WG_USERSPACE="boringtun-cli -f --disable-drop-privileges" tests/net/mesh.sh
+#
+# Checks: membership converges; a VM reaches another node's VM by name when
+# they share a group, and not otherwise; a member can't speak for another
+# node's subnet inside the overlay; a revocation dropped on one node removes
+# the revoked node everywhere.
+set -eu
+
+ROOT=$(cd "$(dirname "$0")/../.." && pwd)
+BIN=${BIN:-$ROOT/target/debug}
+WORK=$(mktemp -d /tmp/catnap-meshtest.XXXXXX)
+CREATED_KVM=""
+failures=0
+NODES="1 2 3"
+
+cleanup() {
+    set +e
+    for n in $NODES; do
+        pid=$(cat "$WORK/n$n.pid" 2>/dev/null) && kill "$pid" 2>/dev/null
+    done
+    sleep 0.5
+    for ns in cm-n1 cm-n2 cm-n3 cm-wan; do
+        ip netns pids "$ns" 2>/dev/null | xargs -r kill -9
+        ip netns del "$ns" 2>/dev/null
+    done
+    rm -f /var/run/wireguard/cnwg1.sock /var/run/wireguard/cnwg2.sock /var/run/wireguard/cnwg3.sock
+    [ -n "$CREATED_KVM" ] && rm -f /dev/kvm
+    [ -n "${KEEP:-}" ] && echo "kept $WORK" || rm -rf "$WORK"
+}
+trap cleanup EXIT INT TERM
+
+ok() { echo "  ok    $1"; }
+fail() { echo "  FAIL  $1"; failures=$((failures + 1)); }
+check() { # NAME EXPECTED_SUBSTRING FILE
+    if grep -q -- "$2" "$3"; then ok "$1"; else fail "$1 (expected '$2')"; fi
+}
+# Retries a command for up to $1 seconds until it succeeds.
+wait_for() {
+    t=$1; shift
+    for _ in $(seq $((t * 5))); do "$@" >/dev/null 2>&1 && return 0; sleep 0.2; done
+    return 1
+}
+
+gcc -O2 -Wall -o "$WORK/fakevm" "$ROOT/tests/net/fakevm.c"
+cp "$ROOT/tests/net/fake-firecracker" "$WORK/firecracker"
+if [ ! -e /dev/kvm ]; then touch /dev/kvm; CREATED_KVM=1; fi
+mkdir -p "$WORK/rootfs/etc"
+touch "$WORK/vmlinux"
+
+# Underlay: a switch in cm-wan, each host on 192.0.2.N/24.
+ip netns add cm-wan
+ip netns exec cm-wan ip link add sw type bridge
+ip netns exec cm-wan ip link set sw up
+for n in $NODES; do
+    ip netns add "cm-n$n"
+    ip link add "cm-n$n-up" type veth peer name "cm-sw$n"
+    ip link set "cm-n$n-up" netns "cm-n$n"
+    ip link set "cm-sw$n" netns cm-wan
+    ip netns exec cm-wan ip link set "cm-sw$n" master sw up
+    ip netns exec "cm-n$n" ip link set lo up
+    ip netns exec "cm-n$n" ip addr add "192.0.2.$n/24" dev "cm-n$n-up"
+    ip netns exec "cm-n$n" ip link set "cm-n$n-up" up
+    echo "nameserver 192.0.2.254" >"$WORK/resolv$n"
+done
+
+nap() { # NODE ARGS...
+    n=$1; shift
+    CATNAP_HOME="$WORK/home$n" ip netns exec "cm-n$n" "$BIN/nap" "$@"
+}
+
+echo "certificate authority"
+"$BIN/nap" mesh init "$WORK/ca" >/dev/null
+"$BIN/nap" mesh issue --ca "$WORK/ca" --name n1 --slot 1 --tag zone=a --group web --out "$WORK/mesh1" >/dev/null
+"$BIN/nap" mesh issue --ca "$WORK/ca" --name n2 --slot 2 --tag zone=b --group web --out "$WORK/mesh2" >/dev/null
+"$BIN/nap" mesh issue --ca "$WORK/ca" --name n3 --slot 3 --tag zone=b --out "$WORK/mesh3" >/dev/null
+if "$BIN/nap" mesh issue --ca "$WORK/ca" --name n4 --slot 2 --out "$WORK/mesh4" >/dev/null 2>&1; then
+    fail "CA refused a second certificate for a taken slot"
+else
+    ok "CA refuses a second certificate for a taken slot"
+fi
+
+export CATNAP_FIRECRACKER="$WORK/firecracker" CATNAP_FIRECRACKER_KERNEL="$WORK/vmlinux" \
+    CATNAP_AGENT=/bin/true RUST_BACKTRACE=0 RUST_LOG=info,catnet=debug
+WG_ARGS=""
+for n in $NODES; do
+    join=""
+    [ "$n" != 1 ] && join="--join 192.0.2.1"
+    set -- --mesh "$WORK/mesh$n" --advertise "192.0.2.$n" --dns-upstream 192.0.2.254:53 $join
+    if [ -n "${WG_USERSPACE:-}" ]; then set -- "$@" --wg-userspace "$WG_USERSPACE"; fi
+    CATNAP_HOME="$WORK/home$n" ip netns exec "cm-n$n" "$BIN/napd" "$@" >"$WORK/napd$n.log" 2>&1 &
+    echo $! >"$WORK/n$n.pid"
+done
+
+peers_alive() { [ "$(nap "$1" peers | grep -c " alive ")" -eq "$2" ]; }
+echo "membership"
+for n in $NODES; do
+    if wait_for 30 peers_alive "$n" 2; then ok "n$n sees both other nodes"; else fail "n$n sees both other nodes"; fi
+done
+nap 3 peers >"$WORK/peers3.log" 2>&1 || true
+check "peers carry certificate tags" "zone=a" "$WORK/peers3.log"
+
+# vm NODE NAME [nap run options] -- SCRIPT: runs to completion, log in $WORK/NAME.log.
+vm() {
+    node=$1 name=$2; shift 2
+    nap "$node" run --name "$name" --hypervisor firecracker --rootfs "$WORK/rootfs" "$@" >/dev/null
+    for _ in $(seq 150); do
+        nap "$node" ps | grep "^$name .*running" >/dev/null || break
+        sleep 0.1
+    done
+    nap "$node" logs "$name" >"$WORK/$name.log"
+}
+
+echo "cross-host traffic by group"
+nap 2 run --name web2 --hypervisor firecracker --rootfs "$WORK/rootfs" --group web -- \
+    /bin/sh -c 'cd /tmp && exec python3 -m http.server 8000' >/dev/null
+nap 2 run --name lone2 --hypervisor firecracker --rootfs "$WORK/rootfs" --no-egress -- \
+    /bin/sh -c 'cd /tmp && exec python3 -m http.server 8000' >/dev/null
+LONE_IP=$(nap 2 ps | sed 's/  */ /g' | grep "^lone2 " | cut -d" " -f6)
+# Wait until n1 knows web2 (its record has gossiped over).
+seen_web2() { nap 1 peers | grep -q "web2"; }
+wait_for 20 seen_web2 || fail "web2's record reached n1"
+vm 1 web1 --group web -- /bin/sh -c "
+    getent hosts web2.catnap | sed 's/^/name:/'
+    curl -s -m 5 -o /dev/null -w 'group:%{http_code}\\n' http://web2.catnap:8000/
+    curl -s -m 3 -o /dev/null -w 'nogroup:%{http_code}\\n' http://$LONE_IP:8000/"
+L="$WORK/web1.log"
+check "remote VM name resolves" "name:10.88.2." "$L"
+check "same group across hosts connects" "group:200" "$L"
+check "VM outside the group unreachable across hosts" "nogroup:000" "$L"
+vm 1 other1 --net -- /bin/sh -c "curl -s -m 3 -o /dev/null -w 'other:%{http_code}\\n' http://web2.catnap:8000/"
+check "VM without the group can't reach it" "other:000" "$WORK/other1.log"
+if nap 3 run --name bad3 --hypervisor firecracker --rootfs "$WORK/rootfs" --group web -- /bin/true >"$WORK/bad3.log" 2>&1; then
+    fail "a node can't put VMs in groups its certificate doesn't grant"
+else
+    ok "a node can't put VMs in groups its certificate doesn't grant"
+fi
+
+echo "overlay source filtering"
+# n3 is a valid member. It speaks for its own subnet (10.88.3.0/24) inside
+# the overlay, then pretends to be an address in n2's.
+B3=$(ip netns exec cm-n3 ip -o -4 addr show | grep "10.88.3.1/" | cut -d" " -f2)
+ip netns exec cm-n3 ip addr add 10.88.3.77/32 dev "$B3"
+ip netns exec cm-n3 ip addr add 10.88.2.77/32 dev "$B3"
+for src in 10.88.3.77 10.88.2.77; do
+    ip netns exec cm-n3 curl -s -m 2 --interface "$src" http://10.88.2.1:9/ >/dev/null 2>&1 || true
+done
+ip netns exec cm-n2 ip neigh show >"$WORK/neigh2.log"
+check "a member's own subnet passes the overlay" "10.88.3.77 " "$WORK/neigh2.log"
+if grep -q "10.88.2.77 " "$WORK/neigh2.log"; then
+    fail "a member's frames claiming another node's subnet are dropped"
+else
+    ok "a member's frames claiming another node's subnet are dropped"
+fi
+
+echo "revocation"
+"$BIN/nap" mesh revoke --ca "$WORK/ca" n3 >/dev/null
+cp "$WORK/ca/crl.json" "$WORK/mesh1/crl.json"
+gone() { ! nap "$1" peers | grep -q "^n3 "; }
+if wait_for 30 gone 1 && wait_for 30 gone 2; then
+    ok "revoking n3 on one node removes it everywhere"
+else
+    fail "revoking n3 on one node removes it everywhere"
+fi
+check "the revocation list reached n2's directory" "serials" "$WORK/mesh2/crl.json"
+ip netns exec cm-n2 wg show cnwg2 peers >"$WORK/wg2.log"
+N3KEY=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["body"]["wg_key"])' "$WORK/mesh3/node.cert.json")
+if grep -q -- "$N3KEY" "$WORK/wg2.log"; then
+    fail "n2 removed n3's WireGuard peer"
+else
+    ok "n2 removed n3's WireGuard peer"
+fi
+
+if [ "$failures" -ne 0 ]; then
+    echo "$failures check(s) failed"
+    for n in $NODES; do echo "--- napd n$n"; tail -40 "$WORK/napd$n.log"; done
+    exit 1
+fi
+echo "all mesh checks passed"

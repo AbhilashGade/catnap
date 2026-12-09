@@ -266,6 +266,7 @@ mod tests {
                 name: "agent".into(),
                 egress: Egress::Restricted,
                 dests: vec![Destination::parse("api.example.com:443").unwrap()],
+                groups: vec![],
             },
         );
         shared.insert(
@@ -274,6 +275,7 @@ mod tests {
                 name: "open".into(),
                 egress: Egress::Open,
                 dests: vec![],
+                groups: vec![],
             },
         );
         shared.insert(
@@ -282,6 +284,7 @@ mod tests {
                 name: "off".into(),
                 egress: Egress::Off,
                 dests: vec![],
+                groups: vec![],
             },
         );
         shared

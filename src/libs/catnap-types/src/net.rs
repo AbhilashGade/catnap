@@ -29,6 +29,10 @@ pub struct NetSpec {
     /// Allow-list entries (see [`Destination::parse`]); only with [`Egress::Restricted`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub allow: Vec<String>,
+    /// VMs that share a group may reach each other, on this host or across
+    /// the mesh. In a mesh, the node's certificate lists the groups allowed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub groups: Vec<String>,
     /// Filled in by napd.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub assigned: Option<NetAssignment>,
@@ -62,8 +66,38 @@ impl NetSpec {
         for entry in &self.allow {
             Destination::parse(entry)?;
         }
+        for group in &self.groups {
+            validate_group(group)?;
+        }
         Ok(())
     }
+}
+
+/// A group name: 1-32 of `a-z 0-9 - _ .`
+pub fn validate_group(group: &str) -> Result<(), String> {
+    if group.is_empty()
+        || group.len() > 32
+        || !group
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"-_.".contains(&b))
+    {
+        return Err(format!(
+            "group {group:?} must be 1-32 characters of a-z, 0-9, '-', '_' or '.'"
+        ));
+    }
+    Ok(())
+}
+
+/// One mesh node as `nap peers` shows it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerInfo {
+    pub name: String,
+    pub slot: u8,
+    pub endpoint: String,
+    /// `self`, `alive` or `down`.
+    pub state: String,
+    pub tags: std::collections::BTreeMap<String, String>,
+    pub vms: Vec<String>,
 }
 
 /// Transport protocol of an allow-list entry.
@@ -284,5 +318,12 @@ mod tests {
         assert!(net.validate().is_err());
         net.allow = vec!["nope".into()];
         assert!(net.validate().is_err());
+        let groups = |g: &str| NetSpec {
+            groups: vec![g.into()],
+            ..NetSpec::default()
+        };
+        assert!(groups("web").validate().is_ok());
+        assert!(groups("Web").validate().is_err());
+        assert!(groups("").validate().is_err());
     }
 }

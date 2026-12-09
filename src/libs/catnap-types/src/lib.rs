@@ -247,6 +247,8 @@ pub enum Request {
     Remove {
         name: String,
     },
+    /// Mesh members (napd --mesh).
+    Peers,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -255,6 +257,7 @@ pub enum Response {
     Ok,
     Vm { vm: VmInfo },
     Vms { vms: Vec<VmInfo> },
+    Peers { peers: Vec<net::PeerInfo> },
     Error { message: String },
 }
 

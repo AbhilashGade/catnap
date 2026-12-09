@@ -75,8 +75,11 @@ nap run --allow api.openai.com:443 --hypervisor firecracker --name agent --rootf
 nap run --no-egress --hypervisor firecracker --name box --rootfs … -- ./untrusted
 ```
 
-VMs can't reach each other or the cloud metadata address, and can't spoof
-addresses. See [VM networking and egress control](docs/networking.md).
+VMs can't reach the cloud metadata address or spoof addresses, and reach
+each other only when they share a `--group`. Hosts can join a mesh
+(`napd --mesh`): WireGuard between nodes with CA-signed identities, gossip
+membership, and a VXLAN overlay so VMs on different hosts share groups and
+`<vm>.catnap` names. See [VM networking and egress control](docs/networking.md).
 
 ## Hypervisor and architecture selection
 

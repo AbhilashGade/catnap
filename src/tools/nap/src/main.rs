@@ -14,6 +14,7 @@ use catnap_types::{Paths, Request, Response, VmSpec};
 use clap::{Args, Parser, Subcommand};
 
 mod exec;
+mod mesh;
 mod mount;
 
 const DEFAULT_PATH: &str = "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
@@ -53,6 +54,11 @@ enum Cmd {
     Unmount(mount::UnmountArgs),
     /// Drop cached data of a remote mounted with --cache, so remote changes show up
     Refresh(mount::RefreshArgs),
+    /// Manage a multi-host mesh's certificate authority
+    #[command(subcommand)]
+    Mesh(mesh::MeshCmd),
+    /// List the nodes of napd's mesh
+    Peers,
 }
 
 #[derive(Args)]
@@ -98,6 +104,10 @@ struct RunArgs {
     /// Network interface with no outbound access, only <vm>.catnap names (implies --net)
     #[arg(long, conflicts_with = "allow")]
     no_egress: bool,
+    /// Put the VM in a group (repeatable; implies --net). VMs that share a
+    /// group can reach each other, on this host or across the mesh
+    #[arg(long = "group", value_name = "NAME")]
+    groups: Vec<String>,
     /// Publish a guest TCP port on the host (repeatable)
     #[arg(short = 'p', long = "publish", value_name = "HOST:GUEST")]
     ports: Vec<String>,
@@ -131,6 +141,8 @@ fn run_cli() -> Result<ExitCode> {
     match cli.command {
         Cmd::Run(args) => return run(&paths, args),
         Cmd::Ps => ps(&paths)?,
+        Cmd::Mesh(cmd) => mesh::run(cmd)?,
+        Cmd::Peers => mesh::peers(&paths)?,
         Cmd::Stop { name, force } => {
             request(
                 &paths,
@@ -197,25 +209,27 @@ fn run(paths: &Paths, args: RunArgs) -> Result<ExitCode> {
         gpu: args.gpu,
         gpu_devices,
         gpu_remote: args.gpu_remote,
-        net: (args.net || args.no_egress || !args.allow.is_empty()).then_some({
-            catnap_types::net::NetSpec {
-                egress: if args.no_egress {
-                    catnap_types::net::Egress::Off
-                } else if args.allow.is_empty() {
-                    catnap_types::net::Egress::Open
-                } else {
-                    catnap_types::net::Egress::Restricted
-                },
-                allow: args.allow,
-                assigned: None,
-            }
-        }),
+        net: (args.net || args.no_egress || !args.allow.is_empty() || !args.groups.is_empty())
+            .then_some({
+                catnap_types::net::NetSpec {
+                    egress: if args.no_egress {
+                        catnap_types::net::Egress::Off
+                    } else if args.allow.is_empty() {
+                        catnap_types::net::Egress::Open
+                    } else {
+                        catnap_types::net::Egress::Restricted
+                    },
+                    allow: args.allow,
+                    groups: args.groups,
+                    assigned: None,
+                }
+            }),
     };
     spec.validate().map_err(anyhow::Error::msg)?;
     if args.interactive {
         if spec.net.is_some() {
             bail!(
-                "--net, --allow and --no-egress need napd, which sets up the network; drop -i and use nap logs"
+                "--net, --allow, --no-egress and --group need napd, which sets up the network; drop -i and use nap logs"
             );
         }
         return run_interactive(paths, &spec);
@@ -272,7 +286,7 @@ fn shim_path() -> Result<PathBuf> {
     Ok(std::env::current_exe()?.with_file_name("catnap-shim"))
 }
 
-fn request(paths: &Paths, req: &Request) -> Result<Response> {
+pub(crate) fn request(paths: &Paths, req: &Request) -> Result<Response> {
     let socket = paths.socket();
     let stream = UnixStream::connect(&socket)
         .with_context(|| format!("cannot reach napd at {} (is it running?)", socket.display()))?;

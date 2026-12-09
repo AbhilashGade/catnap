@@ -10,6 +10,12 @@ publish.workspace = true
 [dependencies]
 anyhow.workspace = true
 catnap-types.workspace = true
+ed25519-dalek = "2.2"
+foca = { version = "1.0", features = ["std", "postcard-codec"] }
+rand = { version = "0.9", default-features = false, features = ["std", "std_rng", "os_rng"] }
+serde.workspace = true
+serde_json.workspace = true
+x25519-dalek = { version = "2.0", features = ["static_secrets"] }
 hickory-proto = { version = "0.25", default-features = false, features = ["std"] }
 tokio.workspace = true
 tracing.workspace = true

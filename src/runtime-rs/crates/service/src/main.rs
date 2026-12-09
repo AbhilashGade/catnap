@@ -45,8 +45,92 @@ struct Args {
     )]
     subnet: String,
     /// DNS server the proxy forwards to. Defaults to the first nameserver in /etc/resolv.conf.
-    #[arg(long, value_name = "IP:PORT", requires = "network")]
+    #[arg(long, value_name = "IP:PORT")]
     dns_upstream: Option<std::net::SocketAddr>,
+    /// Join a multi-host mesh with the node files in DIR (from `nap mesh
+    /// issue`). VM addresses then come from the node's slot in the overlay,
+    /// and `--subnet` is ignored. Implies --network.
+    #[arg(long, value_name = "DIR")]
+    mesh: Option<PathBuf>,
+    /// Underlay address other nodes reach this one at, for WireGuard
+    /// (the cluster's WireGuard port is used if PORT is omitted).
+    #[arg(long, value_name = "IP[:PORT]", requires = "mesh")]
+    advertise: Option<String>,
+    /// Address the join service listens on. Defaults to the advertised IP.
+    #[arg(long, value_name = "IP", requires = "mesh")]
+    listen: Option<std::net::IpAddr>,
+    /// Join service of an existing member (`IP[:PORT]`); repeatable.
+    #[arg(long, value_name = "IP[:PORT]", requires = "mesh")]
+    join: Vec<String>,
+    /// Userspace WireGuard command for kernels without WireGuard, e.g.
+    /// "wireguard-go -f"; the interface name is appended.
+    #[arg(long, value_name = "COMMAND", requires = "mesh")]
+    wg_userspace: Option<String>,
+}
+
+/// `IP` or `IP:PORT`, with `default_port` for the first form.
+fn socket_addr(text: &str, default_port: u16) -> Result<std::net::SocketAddr> {
+    if let Ok(addr) = text.parse() {
+        return Ok(addr);
+    }
+    let ip: std::net::IpAddr = text
+        .parse()
+        .with_context(|| format!("{text:?} is not IP or IP:PORT"))?;
+    Ok((ip, default_port).into())
+}
+
+#[cfg(target_os = "linux")]
+async fn start_network(
+    args: &Args,
+) -> Result<(
+    Option<Arc<catnet::Network>>,
+    Option<Arc<catnet::mesh::Mesh>>,
+)> {
+    use catnet::mesh::{Identity, Mesh, MeshConfig};
+    let Some(dir) = &args.mesh else {
+        if !args.network {
+            return Ok((None, None));
+        }
+        let config = catnet::Config::new(Some(&args.subnet), args.dns_upstream)?;
+        let network = catnet::Network::start(config)
+            .await
+            .context("setting up VM networking (napd --network needs root)")?;
+        return Ok((Some(network), None));
+    };
+    let id = Identity::load(dir)?;
+    let Some(advertise) = &args.advertise else {
+        bail!("--mesh needs --advertise IP[:PORT], the address other nodes reach this one at");
+    };
+    let advertise = socket_addr(advertise, id.cluster.wg_port)?;
+    let join = args
+        .join
+        .iter()
+        .map(|j| socket_addr(j, id.cluster.gossip_port))
+        .collect::<Result<Vec<_>>>()?;
+    let wg_userspace = match &args.wg_userspace {
+        Some(cmd) => {
+            let words: Vec<String> = cmd.split_whitespace().map(String::from).collect();
+            if words.is_empty() {
+                bail!("--wg-userspace is empty");
+            }
+            Some(words)
+        }
+        None => None,
+    };
+    let network = catnet::Network::start(id.network_config(args.dns_upstream)?)
+        .await
+        .context("setting up VM networking (napd --mesh needs root)")?;
+    let config = MeshConfig {
+        dir: dir.clone(),
+        listen: args.listen.unwrap_or(advertise.ip()),
+        advertise,
+        join,
+        wg_userspace,
+    };
+    let mesh = Mesh::start(config, id, Arc::clone(&network))
+        .await
+        .context("joining the mesh")?;
+    Ok((Some(network), Some(mesh)))
 }
 
 /// Backends that attach a VM to a TAP device on the bridge.
@@ -88,6 +172,8 @@ struct Daemon {
     vms: Mutex<HashMap<String, Vm>>,
     #[cfg(target_os = "linux")]
     network: Option<Arc<catnet::Network>>,
+    #[cfg(target_os = "linux")]
+    mesh: Option<Arc<catnet::mesh::Mesh>>,
 }
 
 #[tokio::main]
@@ -99,7 +185,7 @@ async fn main() -> Result<()> {
         .init();
     let args = Args::parse();
     let paths = Paths::from_env().map_err(anyhow::Error::msg)?;
-    let shim = match args.shim {
+    let shim = match args.shim.clone() {
         Some(path) => path,
         None => std::env::current_exe()?.with_file_name("catnap-shim"),
     };
@@ -115,19 +201,10 @@ async fn main() -> Result<()> {
     let vms = load_vms(&paths);
     info!(count = vms.len(), "loaded microVMs from disk");
     #[cfg(target_os = "linux")]
-    let network = if args.network {
-        let config = catnet::Config::new(Some(&args.subnet), args.dns_upstream)?;
-        Some(
-            catnet::Network::start(config)
-                .await
-                .context("setting up VM networking (napd --network needs root)")?,
-        )
-    } else {
-        None
-    };
+    let (network, mesh) = start_network(&args).await?;
     #[cfg(not(target_os = "linux"))]
-    if args.network {
-        bail!("--network is only available on Linux");
+    if args.network || args.mesh.is_some() {
+        bail!("--network and --mesh are only available on Linux");
     }
     let daemon = Arc::new(Daemon {
         paths,
@@ -135,6 +212,8 @@ async fn main() -> Result<()> {
         vms: Mutex::new(vms),
         #[cfg(target_os = "linux")]
         network,
+        #[cfg(target_os = "linux")]
+        mesh,
     });
     let mut sigterm = signal(SignalKind::terminate())?;
     let mut sigint = signal(SignalKind::interrupt())?;
@@ -318,10 +397,21 @@ impl Daemon {
             }),
             Request::Stop { name, force } => self.stop(&name, force).await.map(|()| Response::Ok),
             Request::Remove { name } => self.remove(&name).await.map(|()| Response::Ok),
+            Request::Peers => self.peers(),
         };
         result.unwrap_or_else(|err| Response::Error {
             message: format!("{err:#}"),
         })
+    }
+
+    fn peers(&self) -> Result<Response> {
+        #[cfg(target_os = "linux")]
+        if let Some(mesh) = &self.mesh {
+            return Ok(Response::Peers {
+                peers: mesh.peers(),
+            });
+        }
+        bail!("napd isn't part of a mesh (start it with --mesh)")
     }
 
     async fn run(self: &Arc<Self>, mut spec: VmSpec) -> Result<VmInfo> {

@@ -142,8 +142,11 @@ check "outside addresses rejected" "byip:000" "$L"
 check ".catnap names still answered" "self:10.88.0." "$L"
 
 echo "VM isolation and address reuse"
+# The server sends everything for other VMs through the gateway as well, so
+# the hairpin check below sees a full round trip if the host would route it.
 nap run --name server --hypervisor firecracker --rootfs "$WORK/rootfs" --net -- \
-    /bin/sh -c 'cd /tmp && exec python3 -m http.server 8000' >/dev/null
+    /bin/sh -c 'ip route add 10.88.0.0/25 via 10.88.0.1; ip route add 10.88.0.128/25 via 10.88.0.1
+        cd /tmp && exec python3 -m http.server 8000' >/dev/null
 sleep 1
 nap ps | sed 's/  */ /g' >"$WORK/ps.log"
 check "nap ps shows the address" "server running" "$WORK/ps.log"
@@ -153,12 +156,16 @@ check "server VM is up (host reaches it)" "host-to-vm:200" "$WORK/host.log"
 vm client --no-egress -- /bin/sh -c "
     curl -s -m 3 -o /dev/null -w 'peer:%{http_code}\\n' http://server.catnap:8000/
     ping -c1 -W1 $SERVER_IP >/dev/null 2>&1 && echo ping:ok || echo ping:blocked
+    ip route add $SERVER_IP/32 via 10.88.0.1 dev eth0
+    curl -s -m 3 -o /dev/null -w 'hairpin:%{http_code}\\n' http://$SERVER_IP:8000/
+    ip route del $SERVER_IP/32
     ip addr add $SERVER_IP/32 dev eth0
     python3 -c \"import socket; s=socket.socket(2, 2); s.bind(('$SERVER_IP', 0)); s.sendto(b'spoofed', ('198.51.100.3', 9999))\"
     sleep 1"
 L="$WORK/client.log"
 check "VM cannot reach another VM over HTTP" "peer:000" "$L"
 check "VM cannot ping another VM" "ping:blocked" "$L"
+check "VM cannot reach another VM by routing through the gateway" "hairpin:000" "$L"
 touch "$WORK/udp.log"
 if grep -q spoofed "$WORK/udp.log"; then
     echo "  FAIL  a packet with another VM's address got out"; failures=$((failures + 1))

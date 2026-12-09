@@ -84,7 +84,9 @@ $nap run --name ch --hypervisor cloud-hypervisor --rootfs ~/.catnap/rootfs/alpin
 ```
 
 The image-based backends support boot, logs, agent exec, exit codes, and stop.
-They currently do not support hot mounts or published network ports. See
+They cache unmodified base images (1 GiB default LRU-style limit), avoid a
+redundant rootfs clone, and reduce serial/vsock waits to speed warm boots. They
+currently do not support hot mounts or published network ports. See
 [hypervisor requirements and limitations](docs/hypervisors.md).
 
 ## Live file and spreadsheet search

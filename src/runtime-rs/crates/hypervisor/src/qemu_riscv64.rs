@@ -188,7 +188,7 @@ mod tests {
         let arguments = qemu_arguments(
             Path::new("/opt/catnap/kernels/riscv64/vmlinux"),
             Path::new("/tmp/vm/rootfs.ext4"),
-            "console=ttyS0 reboot=k panic=1 root=/dev/vda rw rootfstype=ext4 init=/custom-agent",
+            "console=ttyS0 reboot=k panic=-1 quiet root=/dev/vda rw rootfstype=ext4 init=/custom-agent",
             4,
             2048,
             1234,
@@ -203,7 +203,7 @@ mod tests {
                 "-kernel",
                 "/opt/catnap/kernels/riscv64/vmlinux",
                 "-append",
-                "console=ttyS0 reboot=k panic=1 root=/dev/vda rw rootfstype=ext4 init=/custom-agent",
+                "console=ttyS0 reboot=k panic=-1 quiet root=/dev/vda rw rootfstype=ext4 init=/custom-agent",
                 "-m",
                 "2048",
                 "-smp",

@@ -35,7 +35,7 @@ const IMAGE_EXTRA_BYTES: u64 = 16 * MIB;
 // prevents a tree of tiny files from producing an image with too few inodes.
 const EXT4_BYTES_PER_INODE: u64 = 16 * 1024;
 const CONNECT_RETRY: Duration = Duration::from_secs(30);
-const CONNECT_POLL: Duration = Duration::from_millis(100);
+const CONNECT_POLL: Duration = Duration::from_millis(5);
 const DEFAULT_SHARES: [&str; 3] = ["catnap", "catnap-mnt", "catnap-tools"];
 
 /// How the host-side Unix socket proxy reaches the guest vsock port.
@@ -123,20 +123,29 @@ impl ProcessVm {
                 })?,
         };
 
-        let copied_root = temp_dir.path().join("rootfs");
-        fs::create_dir(&copied_root).map_err(|err| Error::Call {
-            call: "creating temporary rootfs directory",
-            source: err,
-        })?;
-        copy_rootfs(backend, &config.rootfs, &copied_root)?;
-        for file in &config.root_files {
-            inject_guest_file(backend, &copied_root, file)?;
-        }
-
-        let (used_bytes, file_count) = measure_tree(backend, &copied_root)?;
-        let image_bytes = image_size_bytes(backend, used_bytes, file_count)?;
         let image_path = temp_dir.path().join("rootfs.ext4");
-        create_ext4_image(backend, &copied_root, &image_path, image_bytes)?;
+        if let Err(error) = crate::image_cache::write_cached_image(
+            backend,
+            &config.rootfs,
+            &image_path,
+            &config.root_files,
+        ) {
+            eprintln!("{backend}: cached rootfs preparation failed ({error}); using uncached path");
+            let _ = fs::remove_file(&image_path);
+            let copied_root = temp_dir.path().join("rootfs");
+            fs::create_dir(&copied_root).map_err(|err| Error::Call {
+                call: "creating temporary rootfs directory",
+                source: err,
+            })?;
+            copy_rootfs(backend, &config.rootfs, &copied_root)?;
+            for file in &config.root_files {
+                inject_guest_file(backend, &copied_root, file)?;
+            }
+
+            let (used_bytes, file_count) = measure_tree(backend, &copied_root)?;
+            let image_bytes = image_size_bytes(backend, used_bytes, file_count)?;
+            create_ext4_image(backend, &copied_root, &image_path, image_bytes)?;
+        }
 
         let state_dir = temp_dir.path().join("state");
         fs::create_dir(&state_dir).map_err(|err| {
@@ -257,6 +266,11 @@ impl ProcessVm {
             Some(code) => code,
             None => status.signal().map(|signal| 128 + signal).unwrap_or(1),
         };
+        let code =
+            match crate::image_cache::read_image_text(self.image_path(), "/run/catnap/exit-code") {
+                Ok(Some(text)) => text.parse::<i32>().unwrap_or(code),
+                _ => code,
+            };
         // process::exit skips destructors, so explicitly release the proxy,
         // host socket, temporary rootfs, configuration, and disk image first.
         drop(self);
@@ -410,7 +424,7 @@ pub(super) fn require_device(
 pub(super) fn boot_args(backend: &'static str, init: &str) -> Result<String> {
     validate_init(backend, init)?;
     Ok(format!(
-        "console=ttyS0 reboot=k panic=1 root=/dev/vda rw rootfstype=ext4 init={init}"
+        "console=ttyS0 reboot=k panic=-1 quiet root=/dev/vda rw rootfstype=ext4 init={init}"
     ))
 }
 
@@ -1526,7 +1540,7 @@ mod tests {
     fn common_boot_arguments_honor_and_validate_init() {
         assert_eq!(
             boot_args(BACKEND, "/custom-init").unwrap(),
-            "console=ttyS0 reboot=k panic=1 root=/dev/vda rw rootfstype=ext4 init=/custom-init"
+            "console=ttyS0 reboot=k panic=-1 quiet root=/dev/vda rw rootfstype=ext4 init=/custom-init"
         );
         for init in ["", "catnap-agent", "/bad init", "/bad\ninit"] {
             assert!(boot_args(BACKEND, init).is_err());

@@ -26,6 +26,7 @@ mod remote;
 
 const SHARE_TAG: &str = "catnap";
 const SHARE_DIR: &str = "/run/catnap";
+const EXIT_CODE_FILE: &str = "/run/catnap/exit-code";
 const AGENT_PORT: u32 = 1024;
 const GRACE: Duration = Duration::from_secs(5);
 
@@ -181,12 +182,62 @@ fn reply(result: io::Result<()>) -> String {
 static WORKLOAD_PGID: AtomicI32 = AtomicI32::new(0);
 
 fn main() {
-    match run() {
-        Ok(code) => exit(code),
+    let code = match run() {
+        Ok(code) => code,
         Err((code, msg)) => {
             eprintln!("catnap-agent: {msg}");
-            exit(code)
+            code
         }
+    };
+    write_exit_code(code);
+    exit(code)
+}
+
+/// Image-based VMMs exit with the VMM's status, not the workload's. Persist the
+/// real code in the per-VM root image so the shim can read it with debugfs.
+/// libkrun's share is read-only, where this harmlessly fails with EROFS and its
+/// native process exit status remains authoritative.
+fn write_exit_code(code: i32) {
+    if let Err(error) = sync_exit_code(std::path::Path::new(EXIT_CODE_FILE), code)
+        && error.raw_os_error() != Some(libc::EROFS)
+    {
+        eprintln!("catnap-agent: writing exit code failed: {error}");
+    }
+}
+
+fn sync_exit_code(path: &std::path::Path, code: i32) -> io::Result<()> {
+    let mut file = File::create(path)?;
+    writeln!(file, "{code}")?;
+    file.sync_all()?;
+    // The kernel reboots as soon as PID 1 exits. Flush the containing ext4
+    // filesystem as well, so the host sees the write even on panic=-1.
+    if unsafe { libc::syncfs(file.as_raw_fd()) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exit_code_is_flushed_as_a_parseable_integer() {
+        let directory =
+            std::env::temp_dir().join(format!("catnap-agent-test-{}", std::process::id()));
+        let path = directory.join("exit-code");
+        fs::create_dir_all(&directory).unwrap();
+        sync_exit_code(&path, 7).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "7\n");
+        assert_eq!(
+            fs::read_to_string(&path)
+                .unwrap()
+                .trim()
+                .parse::<i32>()
+                .unwrap(),
+            7
+        );
+        fs::remove_dir_all(directory).unwrap();
     }
 }
 

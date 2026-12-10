@@ -16,6 +16,7 @@ use clap::{Args, Parser, Subcommand};
 mod exec;
 mod mesh;
 mod mount;
+mod share;
 
 const DEFAULT_PATH: &str = "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 
@@ -59,6 +60,12 @@ enum Cmd {
     Mesh(mesh::MeshCmd),
     /// List the nodes of napd's mesh
     Peers,
+    /// Hand files and directories to other nodes and their VMs
+    #[command(subcommand)]
+    Share(share::ShareCmd),
+    /// Send VM root filesystems to other nodes
+    #[command(subcommand)]
+    Image(share::ImageCmd),
 }
 
 #[derive(Args)]
@@ -143,6 +150,8 @@ fn run_cli() -> Result<ExitCode> {
         Cmd::Ps => ps(&paths)?,
         Cmd::Mesh(cmd) => mesh::run(cmd)?,
         Cmd::Peers => mesh::peers(&paths)?,
+        Cmd::Share(cmd) => share::share(&paths, cmd)?,
+        Cmd::Image(cmd) => share::image(&paths, cmd)?,
         Cmd::Stop { name, force } => {
             request(
                 &paths,

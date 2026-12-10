@@ -50,6 +50,17 @@ pub struct NetAssignment {
     /// Host TAP device the VMM attaches to.
     pub tap: String,
     pub mtu: u16,
+    /// The node's Nix binary cache, when napd runs one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nix_cache: Option<NixCache>,
+}
+
+/// A Nix substituter for the guest's `/etc/nix/nix.conf`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NixCache {
+    pub url: String,
+    /// `name:base64` key that signs what the cache serves.
+    pub public_key: String,
 }
 
 impl NetSpec {
@@ -98,6 +109,21 @@ pub struct PeerInfo {
     pub state: String,
     pub tags: std::collections::BTreeMap<String, String>,
     pub vms: Vec<String>,
+}
+
+/// A share, for `nap share ls`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ShareInfo {
+    pub publisher: String,
+    pub name: String,
+    /// `file`, `dir` or `image`.
+    pub kind: String,
+    pub size: u64,
+    pub digest: String,
+    pub to: Vec<String>,
+    pub group: Option<String>,
+    /// Whether this node holds the content.
+    pub here: bool,
 }
 
 /// Transport protocol of an allow-list entry.

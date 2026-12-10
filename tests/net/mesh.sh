@@ -7,9 +7,12 @@
 #   sudo WG_USERSPACE="boringtun-cli -f --disable-drop-privileges" tests/net/mesh.sh
 #
 # Checks: membership converges; a VM reaches another node's VM by name when
-# they share a group, and not otherwise; a member can't speak for another
-# node's subnet inside the overlay; a revocation dropped on one node removes
-# the revoked node everywhere.
+# they share a group, and not otherwise; shares reach nodes by tag, images
+# get installed, tampered content is refused, group shares stay inside the
+# group; a VM with no egress installs Nix paths through its node, which
+# fetches them from a peer and refuses a corrupted one; a member can't speak
+# for another node's subnet inside the overlay; a revocation dropped on one
+# node removes the revoked node everywhere.
 set -eu
 
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
@@ -85,6 +88,15 @@ else
     ok "CA refuses a second certificate for a taken slot"
 fi
 
+# Nix stores: n1 serves a small store with one deliberately corrupted path,
+# n2 starts empty and has to get everything from n1.
+P_GOOD=/nix/store/275h385vig1sqzaf3a098ywm5vdbnvqv-user-environment
+P_BAD=/nix/store/hxcmad417fd8ql9ylx96xpak7da06yiv-libidn2-2.3.8
+NIX="nix --extra-experimental-features nix-command"
+$NIX copy --no-check-sigs --to "local?root=$WORK/nixstore1" "$P_GOOD" "$P_BAD" 2>/dev/null
+chmod u+w "$WORK/nixstore1$P_BAD/lib" "$WORK/nixstore1$P_BAD/lib/libidn2.la"
+echo "# tampered" >>"$WORK/nixstore1$P_BAD/lib/libidn2.la"
+
 export CATNAP_FIRECRACKER="$WORK/firecracker" CATNAP_FIRECRACKER_KERNEL="$WORK/vmlinux" \
     CATNAP_AGENT=/bin/true RUST_BACKTRACE=0 RUST_LOG=info,catnet=debug
 WG_ARGS=""
@@ -93,6 +105,7 @@ for n in $NODES; do
     [ "$n" != 1 ] && join="--join 192.0.2.1"
     set -- --mesh "$WORK/mesh$n" --advertise "192.0.2.$n" --dns-upstream 192.0.2.254:53 $join
     if [ -n "${WG_USERSPACE:-}" ]; then set -- "$@" --wg-userspace "$WG_USERSPACE"; fi
+    [ "$n" != 3 ] && set -- "$@" --nix-cache --nix-store "local?root=$WORK/nixstore$n"
     CATNAP_HOME="$WORK/home$n" ip netns exec "cm-n$n" "$BIN/napd" "$@" >"$WORK/napd$n.log" 2>&1 &
     echo $! >"$WORK/n$n.pid"
 done
@@ -140,6 +153,88 @@ if nap 3 run --name bad3 --hypervisor firecracker --rootfs "$WORK/rootfs" --grou
 else
     ok "a node can't put VMs in groups its certificate doesn't grant"
 fi
+
+echo "shares by tag"
+head -c 300000 /dev/urandom >"$WORK/model.bin"
+nap 1 share put "$WORK/model.bin" --to zone=b >/dev/null
+held() { nap "$1" share ls | grep "^$2 " | grep -q " yes$"; }
+for n in 2 3; do
+    if wait_for 30 held "$n" n1/model.bin; then ok "n$n (zone=b) fetched n1's share"; else fail "n$n (zone=b) fetched n1's share"; fi
+done
+nap 3 share get n1/model.bin "$WORK/model3.bin" >/dev/null 2>&1 || true
+if cmp -s "$WORK/model.bin" "$WORK/model3.bin"; then ok "content arrives intact"; else fail "content arrives intact"; fi
+
+mkdir -p "$WORK/home1/rootfs/tiny/etc"
+echo "ID=tiny" >"$WORK/home1/rootfs/tiny/etc/os-release"
+nap 1 image push tiny --to zone=b >/dev/null
+installed() { [ -f "$WORK/home2/rootfs/tiny/etc/os-release" ]; }
+if wait_for 30 installed; then ok "an image pushed to zone=b is installed on n2"; else fail "an image pushed to zone=b is installed on n2"; fi
+
+echo "notes" >"$WORK/notes.txt"
+nap 2 share put "$WORK/notes.txt" >/dev/null
+seen_notes() { nap 1 share ls | grep -q "^n2/notes.txt "; }
+wait_for 20 seen_notes || true
+nap 1 share ls >"$WORK/ls1.log"
+check "a share without --to isn't fetched until asked" "n2/notes.txt .* no$" "$WORK/ls1.log"
+nap 1 share get notes.txt "$WORK/notes1.txt" >/dev/null 2>&1 || true
+if cmp -s "$WORK/notes.txt" "$WORK/notes1.txt"; then ok "a share is fetched on demand"; else fail "a share is fetched on demand"; fi
+
+echo "original text" >"$WORK/doc.txt"
+nap 1 share put "$WORK/doc.txt" --name doc >/dev/null
+DOC=$(sha256sum "$WORK/doc.txt" | cut -d" " -f1)
+echo "tampered text" >"$WORK/home1/files/blobs/$DOC"
+seen_doc() { nap 3 share ls | grep -q "^n1/doc "; }
+wait_for 20 seen_doc || true
+if nap 3 share get n1/doc "$WORK/doc3.txt" >"$WORK/doc3.log" 2>&1; then
+    fail "content that doesn't match the signed digest is refused"
+else
+    check "content that doesn't match the signed digest is refused" "doesn't match" "$WORK/doc3.log"
+fi
+
+echo "files between VMs"
+echo "hi-from-n1" >"$WORK/hello.txt"
+vm 1 up1 --group web -- /bin/sh -c "
+    curl -s -o /dev/null -w 'put:%{http_code}\\n' -T $WORK/hello.txt 'http://host.catnap/shares/hello.txt?group=web'
+    curl -s -o /dev/null -w 'othergroup:%{http_code}\\n' -T $WORK/hello.txt 'http://host.catnap/shares/x.txt?group=db'"
+check "a VM shares a file with its group" "put:201" "$WORK/up1.log"
+check "a VM can't share with a group it isn't in" "othergroup:403" "$WORK/up1.log"
+vm 2 rd2 --group web -- /bin/sh -c "
+    for i in \$(seq 40); do curl -sf http://host.catnap/shares/hello.txt && break; sleep 0.5; done | sed 's/^/got:/'
+    curl -s http://host.catnap/shares | grep -c hello.txt | sed 's/^/listed:/'"
+check "a VM in the group on another node reads it" "got:hi-from-n1" "$WORK/rd2.log"
+check "it shows in the VM's listing" "listed:1" "$WORK/rd2.log"
+vm 2 nog2 --net -- /bin/sh -c "curl -s -o /dev/null -w 'nogroup:%{http_code}\\n' http://host.catnap/shares/hello.txt"
+check "a VM outside the group can't read it" "nogroup:404" "$WORK/nog2.log"
+if nap 3 share get n1/hello.txt "$WORK/hello3.txt" >"$WORK/hello3.log" 2>&1; then
+    fail "a node not granted the group can't fetch it"
+else
+    ok "a node not granted the group can't fetch it"
+fi
+
+HELLO=$(sha256sum "$WORK/hello.txt" | cut -d" " -f1)
+ip netns exec cm-n3 curl -s -m 3 -o /dev/null -w 'direct:%{http_code}\n' "http://10.89.0.1:7948/blob/$HELLO" >"$WORK/direct3.log" 2>&1 || true
+check "n1 won't serve a group's content to a member without the group" "direct:404" "$WORK/direct3.log"
+ip netns exec cm-n3 curl -s -m 3 -o /dev/null -w 'underlay:%{http_code}\n' "http://192.0.2.1:7948/blob/$HELLO" >"$WORK/underlay3.log" 2>&1 || true
+check "the peer file service isn't reachable outside the tunnel" "underlay:000" "$WORK/underlay3.log"
+
+echo "Nix through the mesh"
+KEY2=$(grep -o 'catnap-n2:[A-Za-z0-9+/=]*' "$WORK/napd2.log" | head -1)
+NIXVM="XDG_CACHE_HOME=$WORK/vmcache nix --extra-experimental-features nix-command copy --from http://host.catnap/nix"
+vm 2 nixvm --no-egress -- /bin/sh -c "
+    $NIXVM --to 'local?root=$WORK/vmstore' --option trusted-public-keys '$KEY2' $P_GOOD >/dev/null 2>&1 && echo good:ok || echo good:fail
+    $NIXVM --to 'local?root=$WORK/vmstore' --option trusted-public-keys '$KEY2' $P_BAD >/dev/null 2>&1 && echo bad:ok || echo bad:fail
+    $NIXVM --to 'local?root=$WORK/vmstore2' --option trusted-public-keys 'other:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=' $P_GOOD >/dev/null 2>&1 && echo wrongkey:ok || echo wrongkey:fail"
+L="$WORK/nixvm.log"
+check "a VM with no egress installs a path (and its closure) through its node" "good:ok" "$L"
+if [ -e "$WORK/vmstore/nix/store/${P_GOOD#/nix/store/}" ] && [ -e "$WORK/vmstore/nix/store/0f8vm1qx122pkdqc77km07dbhhzn5c8w-env-manifest.nix" ]; then
+    ok "the path and its reference are in the VM's store"
+else
+    fail "the path and its reference are in the VM's store"
+fi
+check "n2 got it from n1's store" "fetched from a peer's Nix store" "$WORK/napd2.log"
+check "a NAR that doesn't match its signed hash is refused" "bad:fail" "$L"
+check "NAR fetch failure is logged" "NAR doesn't match its hash" "$WORK/napd2.log"
+check "clients that don't trust the node's key refuse its paths" "wrongkey:fail" "$L"
 
 echo "overlay source filtering"
 # n3 is a valid member. It speaks for its own subnet (10.88.3.0/24) inside

@@ -124,18 +124,21 @@ pub fn inner_filter(peers: &[PeerPlumbing]) -> String {
 
 /// Base rules for the mesh, added after the network's base ruleset. VXLAN
 /// is accepted only from the WireGuard interface, through `mesh_in`. SWIM
-/// (UDP `gossip_port`) and state sync (TCP `gossip_port + 1`) only arrive
+/// (UDP `gossip_port`), state sync (TCP `gossip_port + 1`) and the peer
+/// file service (TCP `gossip_port + 2`) only arrive
 /// through the tunnel; the join handshake (TCP `gossip_port`) is the one
 /// service on the underlay, and it accepts nothing but CA-signed records.
 pub fn mesh_ruleset(wg_iface: &str, gossip_port: u16) -> String {
     let sync_port = gossip_port + 1;
+    let files_port = gossip_port + 2;
     format!(
         "add chain inet catnap mesh_in\n\
          add chain inet catnap mesh_guard {{ type filter hook input priority filter - 1; policy accept; }}\n\
          add rule inet catnap mesh_guard udp dport {VXLAN_PORT} iifname \"{wg_iface}\" jump mesh_in\n\
          add rule inet catnap mesh_guard udp dport {VXLAN_PORT} drop\n\
          add rule inet catnap mesh_guard iifname != \"{wg_iface}\" udp dport {gossip_port} drop\n\
-         add rule inet catnap mesh_guard iifname != \"{wg_iface}\" tcp dport {sync_port} drop\n"
+         add rule inet catnap mesh_guard iifname != \"{wg_iface}\" tcp dport {sync_port} drop\n\
+         add rule inet catnap mesh_guard iifname != \"{wg_iface}\" tcp dport {files_port} drop\n"
     )
 }
 
@@ -197,5 +200,6 @@ mod tests {
         let rules = mesh_ruleset("cnwg1", 7946);
         assert!(rules.contains("iifname \"cnwg1\" jump mesh_in"));
         assert!(rules.contains("iifname != \"cnwg1\" tcp dport 7947 drop"));
+        assert!(rules.contains("iifname != \"cnwg1\" tcp dport 7948 drop"));
     }
 }

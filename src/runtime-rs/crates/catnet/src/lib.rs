@@ -13,9 +13,14 @@
 //! Needs root (or CAP_NET_ADMIN), iproute2 and nftables.
 
 pub mod dns;
+pub mod files;
+pub mod http;
 pub mod ipam;
 pub mod mesh;
 pub mod nft;
+pub mod nixcache;
+pub mod share;
+pub mod store;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::{Ipv4Addr, SocketAddr};
@@ -30,6 +35,10 @@ use tracing::{info, warn};
 
 pub use ipam::Subnet;
 use ipam::{Ipam, mac_for, tap_for};
+
+/// `host.catnap` is the node itself (its gateway address), where VMs find
+/// the file service and Nix cache. No VM may take the name.
+pub const HOST_NAME: &str = "host";
 
 /// Settings for a node's VM network.
 #[derive(Debug, Clone)]
@@ -181,6 +190,8 @@ pub(crate) struct VmPolicy {
 /// State shared by napd's request handlers and the DNS proxy.
 pub(crate) struct Shared {
     pub upstream: SocketAddr,
+    /// The node's gateway address, which `host.catnap` names.
+    gateway: Option<Ipv4Addr>,
     pub runner: Runner,
     vms: Mutex<HashMap<Ipv4Addr, VmPolicy>>,
     /// VMs on other mesh nodes, by node.
@@ -191,6 +202,7 @@ impl Shared {
     fn new(upstream: SocketAddr, runner: Runner) -> Self {
         Self {
             upstream,
+            gateway: None,
             runner,
             vms: Mutex::new(HashMap::new()),
             remote: Mutex::new(HashMap::new()),
@@ -210,6 +222,9 @@ impl Shared {
     }
 
     pub(crate) fn lookup_name(&self, name: &str) -> Option<Ipv4Addr> {
+        if name == HOST_NAME {
+            return self.gateway;
+        }
         let local = self
             .vms
             .lock()
@@ -290,7 +305,9 @@ impl Network {
     }
 
     fn with_runner(config: Config, runner: Runner) -> Self {
-        let shared = Arc::new(Shared::new(config.upstream_dns, runner));
+        let mut shared = Shared::new(config.upstream_dns, runner);
+        shared.gateway = Some(config.subnet.gateway());
+        let shared = Arc::new(shared);
         Self {
             ipam: Mutex::new(Ipam::new(config.subnet)),
             config,
@@ -345,6 +362,9 @@ impl Network {
         previous: Option<Ipv4Addr>,
     ) -> Result<NetAssignment> {
         spec.validate().map_err(anyhow::Error::msg)?;
+        if name == HOST_NAME {
+            bail!("the name {HOST_NAME:?} is taken by the node itself ({HOST_NAME}.catnap)");
+        }
         if self.attached.lock().expect("lock").contains_key(name) {
             bail!("{name} already has a network interface");
         }
@@ -377,6 +397,7 @@ impl Network {
             mac: mac_for(ip),
             tap: tap_for(ip),
             mtu: self.config.mtu,
+            nix_cache: None,
         };
         if let Err(err) = self.plumb(&assignment, spec.egress, &dests).await {
             self.unplumb(&assignment, spec.egress).await;
@@ -481,6 +502,11 @@ impl Network {
             .collect();
         out.sort_by_key(|vm| vm.ip);
         out
+    }
+
+    /// The local VM at this address: its name and groups.
+    pub fn vm_at(&self, ip: Ipv4Addr) -> Option<(String, Vec<String>)> {
+        self.shared.policy(ip).map(|p| (p.name, p.groups))
     }
 
     /// Fires whenever a local VM attaches or detaches.

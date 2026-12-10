@@ -24,6 +24,7 @@ use ed25519_dalek::{Signature, Signer as _, SigningKey, Verifier as _, Verifying
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use crate::ipam::{Subnet, mac_for};
+use crate::share::{MAX_HELD, MAX_SHARES, ShareManifest};
 
 const CERT_DOMAIN: &[u8] = b"catnap-cert-v1\n";
 const RECORD_DOMAIN: &[u8] = b"catnap-record-v1\n";
@@ -76,6 +77,25 @@ pub fn base64(bytes: &[u8]) -> String {
         }
     }
     out
+}
+
+/// Decodes standard base64 (padding optional).
+pub fn unbase64(text: &str) -> Result<Vec<u8>> {
+    let text = text.trim_end_matches('=');
+    let mut out = Vec::with_capacity(text.len() * 3 / 4);
+    let (mut acc, mut bits) = (0_u32, 0_u32);
+    for c in text.bytes() {
+        let v = B64.iter().position(|&b| b == c).context("bad base64")? as u32;
+        acc = (acc << 6) | v;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+            acc &= (1 << bits) - 1;
+        }
+    }
+    ensure!(bits < 6 && acc == 0, "bad base64");
+    Ok(out)
 }
 
 /// Random bytes from the operating system.
@@ -272,6 +292,16 @@ pub struct RecordBody {
     /// Underlay address peers send WireGuard traffic to.
     pub endpoint: SocketAddr,
     pub vms: Vec<VmRecord>,
+    /// Shares this node publishes.
+    #[serde(default)]
+    pub shares: Vec<ShareManifest>,
+    /// Digests of share content this node holds and serves to peers.
+    #[serde(default)]
+    pub held: Vec<String>,
+    /// Public key this node signs Nix binary cache entries with
+    /// (`catnap-<node>:<base64>`), when it runs a cache.
+    #[serde(default)]
+    pub nix_key: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -328,6 +358,40 @@ impl Record {
                     vm.name
                 );
             }
+        }
+        let b = &self.body;
+        ensure!(
+            b.shares.len() <= MAX_SHARES && b.held.len() <= MAX_HELD,
+            "{name} announced too many shares"
+        );
+        let mut names = std::collections::BTreeSet::new();
+        for share in &b.shares {
+            share
+                .validate()
+                .with_context(|| format!("{name} announced a bad share"))?;
+            ensure!(
+                names.insert(&share.name),
+                "{name} announced share {} twice",
+                share.name
+            );
+            if let Some(group) = &share.group {
+                ensure!(
+                    self.cert.body.groups.contains(group),
+                    "{name} scoped share {} to group {group}, which its certificate doesn't grant",
+                    share.name
+                );
+            }
+        }
+        for digest in &b.held {
+            crate::store::validate_digest(digest)?;
+        }
+        if let Some(key) = &b.nix_key {
+            crate::nixcache::parse_public_key(key)
+                .with_context(|| format!("{name} announced a bad Nix key"))?;
+            ensure!(
+                key.starts_with(&format!("{}:", crate::nixcache::key_name(name))),
+                "{name} announced a Nix key under another name"
+            );
         }
         Ok(())
     }
@@ -539,6 +603,9 @@ pub(crate) mod tests {
                 version,
                 endpoint: "192.0.2.10:51820".parse().unwrap(),
                 vms,
+                shares: Vec::new(),
+                held: Vec::new(),
+                nix_key: None,
             },
         )
     }
@@ -661,5 +728,57 @@ pub(crate) mod tests {
         // The WireGuard public key matches the private key.
         assert_eq!(cert.body.wg_key.len(), 44);
         assert_eq!(keys.wg.len(), 44);
+    }
+
+    #[test]
+    fn records_carry_only_shares_and_keys_the_cert_allows() {
+        use crate::share::{ShareKind, ShareManifest};
+        let f = fixture();
+        let (cert, keys) = node(&f, "n1", 1, &["app"]);
+        let sign = |body: RecordBody| Record::sign(&cert, &keys.signing_key().unwrap(), body);
+        let share = |group: Option<&str>| ShareManifest {
+            name: "model.bin".into(),
+            digest: "ab".repeat(32),
+            size: 10,
+            kind: ShareKind::File,
+            to: vec!["zone=fra".into()],
+            group: group.map(String::from),
+            created: 0,
+        };
+        let base = record(&cert, &keys, 1, vec![]).body;
+        let check = |body: RecordBody| sign(body).verify(&f.cluster, None, now_secs());
+
+        let mut ok = base.clone();
+        ok.shares = vec![share(Some("app"))];
+        ok.held = vec!["cd".repeat(32)];
+        ok.nix_key = Some(format!("catnap-n1:{}", base64(&[1; 32])));
+        check(ok.clone()).unwrap();
+
+        let mut b = ok.clone();
+        b.shares = vec![share(Some("db"))];
+        let err = check(b).unwrap_err();
+        assert!(format!("{err:#}").contains("doesn't grant"), "{err:#}");
+
+        let mut b = ok.clone();
+        b.shares = vec![share(None), share(None)];
+        assert!(check(b).is_err(), "duplicate names");
+
+        let mut b = ok.clone();
+        b.held = vec!["../../etc/passwd".into()];
+        assert!(check(b).is_err());
+
+        let mut b = ok.clone();
+        b.nix_key = Some(format!("catnap-n2:{}", base64(&[1; 32])));
+        let err = check(b).unwrap_err();
+        assert!(format!("{err:#}").contains("another name"), "{err:#}");
+
+        let mut b = ok;
+        b.shares = (0..=crate::share::MAX_SHARES)
+            .map(|i| ShareManifest {
+                name: format!("s{i}"),
+                ..share(None)
+            })
+            .collect();
+        assert!(check(b).is_err(), "too many shares");
     }
 }

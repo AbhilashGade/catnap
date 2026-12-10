@@ -81,6 +81,13 @@ each other only when they share a `--group`. Hosts can join a mesh
 membership, and a VXLAN overlay so VMs on different hosts share groups and
 `<vm>.catnap` names. See [VM networking and egress control](docs/networking.md).
 
+Nodes hand each other files and VM images by tag (`nap share put --to
+zone=fra`, `nap image push`), verified against signed sha256 digests and
+fetched from whichever node already holds them. `napd --nix-cache` serves the
+host's Nix store to VMs and to other nodes, and VMs exchange files within
+their groups at `http://host.catnap/`. See
+[Files, images and Nix](docs/files.md).
+
 ## Hypervisor and architecture selection
 
 libkrun remains the default on macOS and Linux x86_64/ARM64. Choose another

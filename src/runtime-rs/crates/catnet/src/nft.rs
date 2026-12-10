@@ -13,6 +13,9 @@ use catnap_types::net::{Destination, Egress, Host, Proto};
 
 use crate::ipam::{Subnet, rule_id};
 
+/// Port of the file service and Nix cache on the gateway (`host.catnap`).
+pub const GATEWAY_HTTP_PORT: u16 = 80;
+
 /// Link-local address of cloud instance metadata services; VMs never reach it.
 pub const METADATA: Ipv4Addr = Ipv4Addr::new(169, 254, 169, 254);
 
@@ -36,6 +39,7 @@ table inet catnap {{
         iifname "{bridge}" ct state established,related accept
         iifname "{bridge}" ip daddr {gw} udp dport 53 accept
         iifname "{bridge}" ip daddr {gw} tcp dport 53 accept
+        iifname "{bridge}" ip daddr {gw} tcp dport {GATEWAY_HTTP_PORT} accept
         iifname "{bridge}" icmp type echo-request accept
         iifname "{bridge}" drop
     }}

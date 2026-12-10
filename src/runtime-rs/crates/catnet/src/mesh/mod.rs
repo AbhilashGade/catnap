@@ -66,6 +66,24 @@ pub struct MeshConfig {
     pub wg_userspace: Option<Vec<String>>,
 }
 
+/// What else a node announces in its record besides its VMs: shares,
+/// held content and its Nix key. Implemented by [`crate::files::Files`].
+pub trait Announce: Send + Sync {
+    fn shares(&self) -> Vec<crate::share::ShareManifest>;
+    fn held(&self) -> Vec<String>;
+    fn nix_key(&self) -> Option<String>;
+    /// Fires when any of the above changes.
+    fn changes(&self) -> tokio::sync::watch::Receiver<u64>;
+}
+
+/// A member as other parts of napd see it.
+#[derive(Debug, Clone)]
+pub struct MemberView {
+    pub record: Record,
+    pub tunnel_ip: Ipv4Addr,
+    pub alive: bool,
+}
+
 /// A node's mesh files, read and checked.
 pub struct Identity {
     pub cluster: Cluster,
@@ -169,7 +187,28 @@ pub struct Mesh {
     applied: tokio::sync::Mutex<Applied>,
     reconcile: Notify,
     swim: mpsc::Sender<Input>,
+    announce: Option<Arc<dyn Announce>>,
+    /// Bumped whenever the member table has been applied.
+    updates: tokio::sync::watch::Sender<u64>,
     _userspace: Mutex<Option<tokio::process::Child>>,
+}
+
+fn own_body(
+    node: &str,
+    version: u64,
+    endpoint: SocketAddr,
+    network: &Network,
+    announce: Option<&Arc<dyn Announce>>,
+) -> RecordBody {
+    RecordBody {
+        node: node.to_string(),
+        version,
+        endpoint,
+        vms: network.local_vms(),
+        shares: announce.map(|a| a.shares()).unwrap_or_default(),
+        held: announce.map(|a| a.held()).unwrap_or_default(),
+        nix_key: announce.and_then(|a| a.nix_key()),
+    }
 }
 
 impl Mesh {
@@ -178,6 +217,7 @@ impl Mesh {
         config: MeshConfig,
         id: Identity,
         network: Arc<Network>,
+        announce: Option<Arc<dyn Announce>>,
     ) -> Result<Arc<Self>> {
         let slot = id.cert.body.slot;
         let tunnel_ip = id.cluster.tunnel_ip(slot)?;
@@ -234,12 +274,13 @@ impl Mesh {
         let own = Record::sign(
             &id.cert,
             &sign_key,
-            RecordBody {
-                node: id.cert.body.name.clone(),
-                version: now_millis(),
-                endpoint: config.advertise,
-                vms: network.local_vms(),
-            },
+            own_body(
+                &id.cert.body.name,
+                now_millis(),
+                config.advertise,
+                &network,
+                announce.as_ref(),
+            ),
         );
         let (swim_tx, swim_rx) = mpsc::channel(1024);
         let mesh = Arc::new(Self {
@@ -255,6 +296,8 @@ impl Mesh {
             applied: tokio::sync::Mutex::new(Applied::default()),
             reconcile: Notify::new(),
             swim: swim_tx,
+            announce,
+            updates: tokio::sync::watch::channel(0).0,
             _userspace: Mutex::new(userspace),
             config,
         });
@@ -441,10 +484,17 @@ impl Mesh {
     /// picks up a newer `crl.json` dropped into the mesh directory.
     async fn resign_loop(self: Arc<Self>) {
         let mut changes = self.network.subscribe();
+        let mut extra = self.announce.as_ref().map(|a| a.changes());
         let mut last = tokio::time::Instant::now();
         loop {
             let changed = tokio::select! {
                 _ = changes.changed() => true,
+                Some(_) = async {
+                    match extra.as_mut() {
+                        Some(rx) => rx.changed().await.ok(),
+                        None => std::future::pending().await,
+                    }
+                } => true,
                 () = tokio::time::sleep(CRL_POLL) => false,
             };
             if let Ok(crl) = read_json::<Crl>(&self.config.dir.join("crl.json")) {
@@ -463,12 +513,13 @@ impl Mesh {
                 *own = Record::sign(
                     &self.cert,
                     &self.sign_key,
-                    RecordBody {
-                        node: self.name().to_string(),
+                    own_body(
+                        self.name(),
                         version,
-                        endpoint: self.config.advertise,
-                        vms: self.network.local_vms(),
-                    },
+                        self.config.advertise,
+                        &self.network,
+                        self.announce.as_ref(),
+                    ),
                 );
             }
             if changed {
@@ -653,7 +704,56 @@ impl Mesh {
         run.nft(&overlay::inner_filter(&peers)).await?;
         self.network.set_remote(remote).await?;
         applied.peers = peers;
+        self.updates.send_modify(|v| *v += 1);
         Ok(())
+    }
+
+    /// Stops a userspace WireGuard process. The kernel interface, if any,
+    /// stays until the next start replaces it.
+    pub async fn shutdown(&self) {
+        let child = self._userspace.lock().expect("userspace lock").take();
+        if let Some(mut child) = child {
+            let _ = child.kill().await;
+        }
+    }
+
+    /// Every member, live or not.
+    pub fn members(&self) -> Vec<MemberView> {
+        let table = self.table.lock().expect("table lock");
+        table
+            .members()
+            .filter_map(|m| {
+                Some(MemberView {
+                    tunnel_ip: self.cluster.tunnel_ip(m.record.cert.body.slot).ok()?,
+                    record: m.record.clone(),
+                    alive: m.alive,
+                })
+            })
+            .collect()
+    }
+
+    /// The member whose tunnel address this is. WireGuard only delivers
+    /// packets from a peer's own tunnel address, so this identifies callers.
+    pub fn member_at(&self, ip: Ipv4Addr) -> Option<MemberView> {
+        self.members().into_iter().find(|m| m.tunnel_ip == ip)
+    }
+
+    /// Fires after each change to the member table has been applied.
+    pub fn subscribe(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.updates.subscribe()
+    }
+
+    pub fn cert(&self) -> &Cert {
+        &self.cert
+    }
+
+    pub fn tunnel_ip(&self) -> Ipv4Addr {
+        self.tunnel_ip
+    }
+
+    /// TCP port of the peer file service inside the tunnel.
+    pub fn files_port(&self) -> u16 {
+        self.cluster.gossip_port + 2
     }
 
     /// This node and its members, for `nap peers`.

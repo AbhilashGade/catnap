@@ -249,6 +249,28 @@ pub enum Request {
     },
     /// Mesh members (napd --mesh).
     Peers,
+    /// Publish a file or directory (absolute path on the host) as a share.
+    SharePut {
+        name: String,
+        path: PathBuf,
+        /// A root filesystem, unpacked into receivers' rootfs directory.
+        #[serde(default)]
+        image: bool,
+        /// Tag selectors of nodes that fetch it right away.
+        #[serde(default)]
+        to: Vec<String>,
+        #[serde(default)]
+        group: Option<String>,
+    },
+    ShareList,
+    /// Copy a share (`[NODE/]NAME`) to `dest`, fetching it first if needed.
+    ShareGet {
+        spec: String,
+        dest: PathBuf,
+    },
+    ShareRemove {
+        name: String,
+    },
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -258,6 +280,7 @@ pub enum Response {
     Vm { vm: VmInfo },
     Vms { vms: Vec<VmInfo> },
     Peers { peers: Vec<net::PeerInfo> },
+    Shares { shares: Vec<net::ShareInfo> },
     Error { message: String },
 }
 

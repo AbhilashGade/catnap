@@ -29,6 +29,49 @@ pub struct Assigned {
     pub gateway: Ipv4Addr,
     pub dns: Ipv4Addr,
     pub mtu: u16,
+    #[serde(default)]
+    pub nix_cache: Option<NixCache>,
+}
+
+/// The node's Nix binary cache.
+#[derive(Deserialize)]
+pub struct NixCache {
+    pub url: String,
+    pub public_key: String,
+}
+
+const NIX_CONF: &str = "/etc/nix/nix.conf";
+const NIX_BEGIN: &str = "# catnap: the node's binary cache (rewritten at boot)";
+const NIX_END: &str = "# catnap end";
+
+/// `existing` nix.conf with catnap's block replaced (or added). Uses the
+/// `extra-` settings so the image's own substituters and keys stay.
+fn nix_conf(existing: &str, cache: &NixCache) -> String {
+    let mut out = String::new();
+    let mut skipping = false;
+    for line in existing.lines() {
+        if line == NIX_BEGIN {
+            skipping = true;
+        } else if skipping && line == NIX_END {
+            skipping = false;
+        } else if !skipping {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    out.push_str(&format!(
+        "{NIX_BEGIN}\nextra-substituters = {}\nextra-trusted-public-keys = {}\n{NIX_END}\n",
+        cache.url, cache.public_key
+    ));
+    out
+}
+
+fn setup_nix(cache: &NixCache) -> std::io::Result<()> {
+    let existing = fs::read_to_string(NIX_CONF).unwrap_or_default();
+    fs::create_dir_all("/etc/nix")?;
+    // Images often link nix.conf into the store; replace the link with a file.
+    let _ = fs::remove_file(NIX_CONF);
+    fs::write(NIX_CONF, nix_conf(&existing, cache))
 }
 
 /// The guest NIC napd's TAP device appears as.
@@ -222,6 +265,11 @@ pub fn setup(name: Option<&str>, net: &Net) {
             eprintln!("catnap-agent: writing {path}: {err}");
         }
     }
+    if let Some(cache) = &assigned.nix_cache {
+        if let Err(err) = setup_nix(cache) {
+            eprintln!("catnap-agent: writing {NIX_CONF}: {err}");
+        }
+    }
     // SAFETY: the pointer and length describe `name`'s bytes.
     if unsafe { libc::sethostname(name.as_ptr().cast(), name.len()) } < 0 {
         eprintln!(
@@ -234,6 +282,26 @@ pub fn setup(name: Option<&str>, net: &Net) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nix_conf_block_is_replaced_not_repeated() {
+        let cache = NixCache {
+            url: "http://10.88.1.1/nix".into(),
+            public_key: "catnap-n1:AAAA".into(),
+        };
+        let once = nix_conf("experimental-features = nix-command\n", &cache);
+        assert!(once.starts_with("experimental-features = nix-command\n"));
+        assert!(once.contains("extra-substituters = http://10.88.1.1/nix\n"));
+        assert!(once.contains("extra-trusted-public-keys = catnap-n1:AAAA\n"));
+        let moved = NixCache {
+            url: "http://10.88.2.1/nix".into(),
+            public_key: "catnap-n2:BBBB".into(),
+        };
+        let twice = nix_conf(&once, &moved);
+        assert_eq!(twice.matches(NIX_BEGIN).count(), 1);
+        assert!(!twice.contains("10.88.1.1"));
+        assert!(twice.contains("10.88.2.1"));
+    }
 
     #[test]
     fn netmasks() {

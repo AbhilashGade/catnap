@@ -184,7 +184,12 @@ entries, and refuses its records from then on. Certificates also expire
 (`--days`, default 365).
 
 **Ports.** Allow UDP 51820 (WireGuard) and TCP 7946 (join) between nodes on
-the underlay. Gossip and sync only run inside the tunnel.
+the underlay. Gossip, sync and the peer file service only run inside the
+tunnel.
+
+**Files.** Nodes also hand each other files, VM images and Nix store paths,
+and VMs exchange files within their groups through `host.catnap`. See
+[Files, images and Nix](files.md).
 
 ## Requirements and interactions
 
@@ -200,8 +205,10 @@ the underlay. Gossip and sync only run inside the tunnel.
   `catnap0` there, for example with
   `iptables -I FORWARD -i catnap0 -j ACCEPT` and
   `iptables -I FORWARD -o catnap0 -m state --state RELATED,ESTABLISHED -j ACCEPT`.
-- **Port 53:** the DNS proxy listens on the gateway address only, so it
-  doesn't conflict with a resolver on `127.0.0.53`.
+- **Ports 53 and 80:** the DNS proxy and the file service listen on the
+  gateway address only, so they don't conflict with services on the host's
+  other addresses. VMs may always reach both, whatever their egress
+  policy. `host.catnap` names the gateway, and no VM may be called `host`.
 - **Backends:** libkrun and wasm-kernel refuse `--net`. libkrun guests
   already have outbound networking through TSI, and catnap can't restrict
   it.
@@ -215,6 +222,6 @@ namespace standing in for the guest. The bridge, nftables rules, NAT and DNS
 proxy under test are the real ones.
 
 `tests/net/mesh.sh` does the same for the mesh with three namespaces as three
-nodes. It checks membership, cross-host traffic by group, overlay source
-filtering, and revocation. Point `WG_USERSPACE` at a userspace WireGuard if
-the kernel has none.
+nodes. It checks membership, cross-host traffic by group, shares, images,
+files between VMs, the Nix cache, overlay source filtering, and revocation.
+Point `WG_USERSPACE` at a userspace WireGuard if the kernel has none.

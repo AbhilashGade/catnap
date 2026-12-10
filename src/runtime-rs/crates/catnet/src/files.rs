@@ -398,9 +398,13 @@ impl Files {
             })
             .collect();
         ensure!(!holders.is_empty(), "no live node holds share {}", m.name);
-        // Spread the load: the publisher isn't always asked first.
+        // Spread the load (the publisher isn't always asked first), but try
+        // holders in this node's zone before anyone farther away.
         let start = usize::from(random::<1>()[0]) % holders.len();
         holders.rotate_left(start);
+        if let Some(mesh) = self.mesh.get() {
+            holders.sort_by_key(|h| !mesh.is_local(h));
+        }
         let port = self.mesh.get().map(|m| m.files_port()).unwrap_or_default();
         let mut last = None;
         for holder in holders {
@@ -840,13 +844,33 @@ impl Files {
         Ok(found)
     }
 
-    /// Asks every eligible peer at once; takes the first answer that is
-    /// signed by that peer and whose NAR matches.
+    /// Asks eligible peers in this node's zone at once, then the rest if
+    /// none of them has it; takes the first answer that is signed by that
+    /// peer and whose NAR matches.
     async fn nix_from_peers(&self, nix: &NixSide, hash: &str) -> Option<PathInfo> {
         let mesh = self.mesh.get()?;
-        let port = mesh.files_port();
+        let (local, remote): (Vec<MemberView>, Vec<MemberView>) = self
+            .members()
+            .into_iter()
+            .filter(|p| p.alive)
+            .partition(|p| mesh.is_local(p));
+        for peers in [local, remote] {
+            if let Some(info) = self.nix_from(nix, hash, peers).await {
+                return Some(info);
+            }
+        }
+        None
+    }
+
+    async fn nix_from(
+        &self,
+        nix: &NixSide,
+        hash: &str,
+        peers: Vec<MemberView>,
+    ) -> Option<PathInfo> {
+        let port = self.mesh.get()?.files_port();
         let mut asks = tokio::task::JoinSet::new();
-        for peer in self.members().into_iter().filter(|p| p.alive) {
+        for peer in peers {
             let Some(key) = peer.record.body.nix_key.clone() else {
                 continue;
             };

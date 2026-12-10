@@ -150,6 +150,19 @@ nap peers                     # nodes, their state, tags and VMs
   and an entry per remote VM's MAC. The VM MTU drops to 1370 to fit both
   headers.
 
+**Locality.** Gossip and transfers prefer nearby nodes. A node's zone is
+its certificate's `zone` tag; `napd --locality TAG` picks another tag.
+- **Anti-entropy:** three in four rounds pick a peer in the node's own zone
+  when there is one. The rest pick any peer, so zones still converge.
+- **Change pushes:** a node's changes go at once to every peer in its zone
+  and to one random peer in each other zone. That peer passes it on within
+  its zone.
+- **Shares and Nix:** holders in the node's own zone are asked first,
+  others only if none of them has it.
+
+Nodes without the tag count as their own zone and are always told
+directly.
+
 **What a node can and can't claim.** Each node publishes one record: its
 endpoint and its VMs (name, address, MAC, groups). The node signs it with
 the key in its certificate, and every other node checks it before using it:

@@ -25,6 +25,41 @@ pub struct Principal {
     pub subject: Obj,
     /// The CA marked the certificate as an administrator's.
     pub admin: bool,
+    /// The scheduler on the Paxos leader. Never set from a certificate.
+    #[serde(default)]
+    pub system: bool,
+}
+
+impl Principal {
+    pub fn system() -> Self {
+        Self {
+            subject: Obj::new("node", "scheduler"),
+            admin: false,
+            system: true,
+        }
+    }
+}
+
+/// Keep near (or away from) another service's replicas, judged per value
+/// of `topology`: `node`, or a node tag key such as `zone`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Affinity {
+    /// `namespace/name`.
+    pub service: String,
+    pub topology: String,
+    #[serde(default)]
+    pub anti: bool,
+    /// Required rules filter nodes; preferred ones only weigh in.
+    #[serde(default)]
+    pub required: bool,
+}
+
+/// One replica's assignment.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Instance {
+    pub service: String,
+    pub index: u32,
+    pub node: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -101,6 +136,11 @@ pub struct ServiceSpec {
     pub egress: Egress,
     #[serde(default)]
     pub allow: Vec<String>,
+    /// Spread replicas evenly over this node tag's values (e.g. `zone`).
+    #[serde(default)]
+    pub spread: Option<String>,
+    #[serde(default)]
+    pub affinity: Vec<Affinity>,
 }
 
 fn open() -> Egress {
@@ -120,6 +160,21 @@ pub fn split_service(name: &str) -> Result<(&str, &str)> {
 impl ServiceSpec {
     pub fn validate(&self) -> Result<()> {
         split_service(&self.name)?;
+        catnap_types::validate_name(&crate::sched::instance_id(
+            &self.name,
+            self.replicas.max(1) - 1,
+        ))
+        .map_err(|_| anyhow::anyhow!("service name {} is too long for its VM names", self.name))?;
+        if let Some(key) = &self.spread {
+            catnet::mesh::identity::validate_label("tag", key)?;
+        }
+        ensure!(self.affinity.len() <= 16, "at most 16 affinity rules");
+        for r in &self.affinity {
+            split_service(&r.service)?;
+            if r.topology != "node" {
+                catnet::mesh::identity::validate_label("tag", &r.topology)?;
+            }
+        }
         catnap_types::validate_name(&self.image).map_err(anyhow::Error::msg)?;
         ensure!(
             !self.command.is_empty(),
@@ -174,14 +229,24 @@ pub struct Service {
     pub spec: ServiceSpec,
     /// Log index of the last change to the spec.
     pub version: u64,
+    /// Who last deployed it; placement is checked against their access to nodes.
+    pub deployed_by: Obj,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Command {
-    PutService(ServiceSpec),
+    PutService(Box<ServiceSpec>),
     DeleteService(String),
-    Scale { name: String, replicas: u32 },
-    Relations { add: Vec<Tuple>, remove: Vec<Tuple> },
+    Scale {
+        name: String,
+        replicas: u32,
+    },
+    Relations {
+        add: Vec<Tuple>,
+        remove: Vec<Tuple>,
+    },
+    /// From the scheduler only.
+    Place(crate::sched::Placement),
 }
 
 /// One log entry.
@@ -202,6 +267,8 @@ const DEDUP_WINDOW: usize = 65_536;
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct State {
     pub services: BTreeMap<String, Service>,
+    /// Replica assignments, by VM name.
+    pub instances: BTreeMap<String, Instance>,
     pub graph: Graph,
     /// Number of log entries applied.
     pub applied: u64,
@@ -275,8 +342,9 @@ impl State {
                 self.services.insert(
                     spec.name.clone(),
                     Service {
-                        spec: spec.clone(),
+                        spec: (**spec).clone(),
                         version: index,
+                        deployed_by: actor.subject.clone(),
                     },
                 );
                 self.graph.insert(Tuple {
@@ -294,6 +362,7 @@ impl State {
                 ensure!(self.services.contains_key(name), "no service {name}");
                 self.require(schema, actor, &Obj::new("service", name), "deploy")?;
                 self.services.remove(name);
+                self.instances.retain(|_, i| i.service != *name);
                 self.graph.remove_object(&Obj::new("service", name));
                 Ok(format!("{name} deleted"))
             }
@@ -305,6 +374,26 @@ impl State {
                 svc.spec.replicas = *replicas;
                 svc.version = index;
                 Ok(format!("{name} scaled to {replicas}"))
+            }
+            Command::Place(p) => {
+                ensure!(actor.system, "only the scheduler places replicas");
+                for id in &p.remove {
+                    self.instances.remove(id);
+                }
+                let mut placed = 0;
+                for inst in &p.set {
+                    // The service may have changed between planning and now.
+                    let Some(svc) = self.services.get(&inst.service) else {
+                        continue;
+                    };
+                    if inst.index >= svc.spec.replicas {
+                        continue;
+                    }
+                    let id = crate::sched::instance_id(&inst.service, inst.index);
+                    self.instances.insert(id, inst.clone());
+                    placed += 1;
+                }
+                Ok(format!("{placed} placed, {} removed", p.remove.len()))
             }
             Command::Relations { add, remove } => {
                 ensure!(
@@ -339,6 +428,7 @@ pub(crate) mod tests {
         Principal {
             subject: Obj::new("user", name),
             admin,
+            system: false,
         }
     }
 
@@ -371,7 +461,12 @@ pub(crate) mod tests {
     fn deploy_needs_permission_granted_by_an_owner() {
         let mut s = State::default();
         let (root, alice, bob) = (user("root", true), user("alice", false), user("bob", false));
-        let err = run(&mut s, &alice, Command::PutService(spec("prod/api"))).unwrap_err();
+        let err = run(
+            &mut s,
+            &alice,
+            Command::PutService(Box::new(spec("prod/api"))),
+        )
+        .unwrap_err();
         assert!(
             err.to_string().contains("may not deploy namespace:prod"),
             "{err}"
@@ -380,7 +475,12 @@ pub(crate) mod tests {
         assert!(run(&mut s, &alice, rel(&["namespace:prod#deployer@user:alice"])).is_err());
         run(&mut s, &root, rel(&["namespace:prod#owner@user:alice"])).unwrap();
         run(&mut s, &alice, rel(&["namespace:prod#deployer@user:bob"])).unwrap();
-        run(&mut s, &bob, Command::PutService(spec("prod/api"))).unwrap();
+        run(
+            &mut s,
+            &bob,
+            Command::PutService(Box::new(spec("prod/api"))),
+        )
+        .unwrap();
         assert_eq!(s.services["prod/api"].spec.replicas, 2);
         run(
             &mut s,

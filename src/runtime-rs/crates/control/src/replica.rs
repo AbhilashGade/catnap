@@ -28,6 +28,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tracing::{debug, info, warn};
 
 use crate::rebac::Schema;
+use crate::sched::NodeSource;
 use crate::state::{Command, Entry, Principal, State};
 use crate::storage::Journal;
 
@@ -36,6 +37,7 @@ pub const TICK: Duration = Duration::from_millis(50);
 const ELECTION_TICKS: u64 = 10;
 const RESEND_TICKS: u64 = 20;
 const PROPOSE_TIMEOUT: Duration = Duration::from_secs(10);
+const SCHEDULE_EVERY: Duration = Duration::from_secs(2);
 /// A proposal not applied by then is proposed again (same id).
 const REPROPOSE_AFTER: Duration = Duration::from_millis(1500);
 const MAX_FRAME: usize = 64 << 20;
@@ -353,6 +355,41 @@ impl Replica {
     pub fn me(&self) -> NodeId {
         self.me
     }
+
+    /// Runs the scheduler whenever this replica is the Paxos leader: every
+    /// few seconds, and after each applied change. Instances on nodes down
+    /// for `grace` move.
+    pub fn start_scheduler(self: &Arc<Self>, nodes: Arc<dyn NodeSource>, grace: Duration) {
+        let replica = Arc::clone(self);
+        tokio::spawn(async move {
+            let mut applied = replica.applied.subscribe();
+            loop {
+                tokio::select! {
+                    _ = applied.changed() => {}
+                    () = tokio::time::sleep(SCHEDULE_EVERY) => {}
+                }
+                if replica.status().0 != Some(replica.me) {
+                    continue;
+                }
+                let view = nodes.nodes();
+                let placement = replica.read(|state, _| crate::sched::plan(state, &view, grace));
+                if placement.is_empty() {
+                    continue;
+                }
+                info!(
+                    placed = placement.set.len(),
+                    removed = placement.remove.len(),
+                    "scheduling"
+                );
+                if let Err(err) = replica
+                    .propose(Principal::system(), Command::Place(placement))
+                    .await
+                {
+                    debug!("placement not applied: {err:#}");
+                }
+            }
+        });
+    }
 }
 
 async fn read_frame(r: &mut (impl AsyncReadExt + Unpin)) -> Result<Msg> {
@@ -476,7 +513,7 @@ mod tests {
 
         // Proposed at a follower: forwarded to the leader and decided.
         let follower = *sim.nodes.iter().find(|&&n| n != first).unwrap();
-        sim.propose(follower, 1, Command::PutService(spec("prod/api")));
+        sim.propose(follower, 1, Command::PutService(Box::new(spec("prod/api"))));
         sim.run(10);
         assert_eq!(sim.outcomes[&1], Ok("prod/api created".into()));
         for core in sim.cores.values() {
@@ -488,7 +525,7 @@ mod tests {
         sim.run(80);
         let second = sim.leader().expect("a new leader");
         assert_ne!(second, first);
-        sim.propose(second, 2, Command::PutService(spec("prod/db")));
+        sim.propose(second, 2, Command::PutService(Box::new(spec("prod/db"))));
         sim.run(10);
         assert_eq!(sim.outcomes[&2], Ok("prod/db created".into()));
 
@@ -499,7 +536,7 @@ mod tests {
             .find(|&&n| n != first && n != second)
             .unwrap();
         sim.down.insert(last);
-        sim.propose(second, 3, Command::PutService(spec("prod/cache")));
+        sim.propose(second, 3, Command::PutService(Box::new(spec("prod/cache"))));
         sim.run(40);
         assert!(!sim.outcomes.contains_key(&3), "a minority must not decide");
 
@@ -529,11 +566,11 @@ mod tests {
         let follower = *sim.nodes.iter().find(|&&n| n != leader).unwrap();
         // The leader dies before the follower's forwarded proposal reaches it.
         sim.down.insert(leader);
-        sim.propose(follower, 7, Command::PutService(spec("prod/api")));
+        sim.propose(follower, 7, Command::PutService(Box::new(spec("prod/api"))));
         sim.run(80);
         assert!(sim.leader().is_some_and(|l| l != leader), "a new leader");
         let lost = !sim.outcomes.contains_key(&7);
-        sim.propose(follower, 7, Command::PutService(spec("prod/api")));
+        sim.propose(follower, 7, Command::PutService(Box::new(spec("prod/api"))));
         sim.run(20);
         assert_eq!(
             sim.outcomes[&7],
@@ -542,7 +579,7 @@ mod tests {
         );
         // Proposing it yet again changes nothing.
         let before = sim.cores[&follower].state.services["prod/api"].version;
-        sim.propose(follower, 7, Command::PutService(spec("prod/api")));
+        sim.propose(follower, 7, Command::PutService(Box::new(spec("prod/api"))));
         sim.run(20);
         assert_eq!(sim.outcomes[&7], Ok("already applied".into()));
         assert_eq!(
@@ -558,7 +595,7 @@ mod tests {
         let mut sim = Sim::new(&[1, 2, 3]);
         sim.run(60);
         let l = sim.leader().unwrap();
-        sim.propose(l, 1, Command::PutService(spec("prod/api")));
+        sim.propose(l, 1, Command::PutService(Box::new(spec("prod/api"))));
         sim.run(10);
         let path = sim.dir.join("1.journal");
         let mut f = std::fs::OpenOptions::new()

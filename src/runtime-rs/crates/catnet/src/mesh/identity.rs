@@ -337,7 +337,37 @@ pub struct RecordBody {
     /// (`catnap-<node>:<base64>`), when it runs a cache.
     #[serde(default)]
     pub nix_key: Option<String>,
+    /// What the node offers to scheduled replicas.
+    #[serde(default)]
+    pub capacity: Option<Capacity>,
+    /// Scheduled replicas this node runs, and how they're doing.
+    #[serde(default)]
+    pub instances: Vec<InstanceStatus>,
 }
+
+/// Resources a node offers to the scheduler.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Capacity {
+    pub cpus: u32,
+    pub memory_mib: u64,
+}
+
+/// One scheduled replica as its node reports it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InstanceStatus {
+    /// The replica's VM name (`<namespace>-<name>-<index>`).
+    pub id: String,
+    /// `starting`, `running`, `backoff` or `failed`.
+    pub state: String,
+    /// Passed its health check (or has none and is running).
+    pub healthy: bool,
+    pub restarts: u32,
+    #[serde(default)]
+    pub ip: Option<Ipv4Addr>,
+}
+
+/// Most replicas one node may report.
+pub const MAX_INSTANCES: usize = 2048;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Record {
@@ -419,6 +449,22 @@ impl Record {
         }
         for digest in &b.held {
             crate::store::validate_digest(digest)?;
+        }
+        ensure!(
+            b.instances.len() <= MAX_INSTANCES,
+            "{name} reported too many replicas"
+        );
+        for inst in &b.instances {
+            ensure!(
+                inst.id.len() <= 160 && inst.state.len() <= 16,
+                "{name} reported a malformed replica"
+            );
+            if let Some(ip) = inst.ip {
+                ensure!(
+                    subnet.contains(ip),
+                    "{name} reported a replica outside its subnet"
+                );
+            }
         }
         if let Some(key) = &b.nix_key {
             crate::nixcache::parse_public_key(key)
@@ -651,6 +697,8 @@ pub(crate) mod tests {
                 shares: Vec::new(),
                 held: Vec::new(),
                 nix_key: None,
+                capacity: None,
+                instances: Vec::new(),
             },
         )
     }

@@ -106,7 +106,7 @@ start_napd() { # NODE
     # Every node knows another member to rejoin through after a restart.
     join=1
     [ "$n" = 1 ] && join=2
-    set -- --mesh "$WORK/mesh$n" --advertise "192.0.2.$n" --dns-upstream 192.0.2.254:53 --join "192.0.2.$join"
+    set -- --mesh "$WORK/mesh$n" --advertise "192.0.2.$n" --dns-upstream 192.0.2.254:53 --join "192.0.2.$join" --reschedule-after 5
     if [ -n "${WG_USERSPACE:-}" ]; then set -- "$@" --wg-userspace "$WG_USERSPACE"; fi
     [ "$n" != 3 ] && set -- "$@" --nix-cache --nix-store "local?root=$WORK/nixstore$n"
     CATNAP_HOME="$WORK/home$n" ip netns exec "cm-n$n" "$BIN/napd" "$@" >>"$WORK/napd$n.log" 2>&1 &
@@ -260,7 +260,7 @@ check "an administrator logs in with a CA-issued certificate" "user:root (admini
 check "a plain user logs in" "user:bob" "$WORK/login-bob.log"
 has_leader() { u root control status | grep -q "leader slot"; }
 if wait_for 20 has_leader; then ok "the control nodes elect a Paxos leader"; else fail "the control nodes elect a Paxos leader"; fi
-deploy() { u "$1" svc deploy --name "$2" --image tiny --replicas "${3:-1}" -- /bin/sleep 1000; }
+deploy() { u "$1" svc deploy --hypervisor firecracker --name "$2" --image tiny --replicas "${3:-1}" -- /bin/sleep 1000; }
 if deploy bob prod/api >"$WORK/deny.log" 2>&1; then
     fail "a user without a relationship can't deploy"
 else
@@ -316,6 +316,67 @@ if grep -q "10.88.2.77 " "$WORK/neigh2.log"; then
 else
     ok "a member's frames claiming another node's subnet are dropped"
 fi
+
+echo "scheduling"
+dep() { u root svc deploy --hypervisor firecracker --image tiny "$@" >>"$WORK/deploys.log" 2>&1; }
+dep --name prod/web --replicas 3 --spread zone --health-port 8000 --health-path / -- \
+    /bin/sh -c 'cd /tmp && exec python3 -m http.server 8000'
+# Three db replicas, zone b only (two nodes), at most one per node: one waits.
+dep --name prod/db --replicas 3 --placement zone=b --anti-affinity prod/db -- /bin/sleep 1000
+dep --name prod/cache --affinity prod/db -- /bin/sleep 1000
+dep --name prod/fra --placement zone=a -- /bin/sleep 1000
+dep --name prod/nowhere --placement zone=mars -- /bin/sleep 1000
+ps_of() { u root svc ps ${1:+"$1"} 2>/dev/null; }
+healthy() { [ "$(ps_of "$1" | grep -c " running .* yes ")" -eq "$2" ]; }
+placed() { [ "$(ps_of "$1" | grep -c "^prod-")" -eq "$2" ]; }
+if wait_for 60 healthy prod/web 3; then ok "three web replicas run and pass their HTTP health check"; else fail "three web replicas run and pass their HTTP health check"; ps_of prod/web; fi
+ps_of prod/web >"$WORK/web-ps.log"
+if grep -q " n1 " "$WORK/web-ps.log" && grep -qE " n[23] " "$WORK/web-ps.log"; then
+    ok "web is spread across zones a and b"
+else
+    fail "web is spread across zones a and b"
+fi
+wait_for 30 placed prod/cache 1 || true
+DB_NODES=$(ps_of prod/db | awk '/^prod-/ {print $2}' | sort | tr '\n' ' ')
+CACHE_NODE=$(ps_of prod/cache | awk '/^prod-/ {print $2}')
+if [ "$DB_NODES" = "n2 n3 " ]; then
+    ok "anti-affinity keeps db one per node, leaving the third replica unplaced ($DB_NODES)"
+else
+    fail "anti-affinity keeps db one per node, leaving the third replica unplaced ($DB_NODES)"
+fi
+case " $DB_NODES " in *" $CACHE_NODE "*) ok "affinity puts cache next to a db ($CACHE_NODE)" ;; *) fail "affinity puts cache next to a db ($CACHE_NODE vs $DB_NODES)" ;; esac
+wait_for 30 placed prod/fra 1 || true
+ps_of prod/fra >"$WORK/fra-ps.log"
+check "a placement selector pins fra to zone a" " n1 " "$WORK/fra-ps.log"
+if placed prod/nowhere 0; then ok "a service no node matches stays unplaced"; else fail "a service no node matches stays unplaced"; fi
+
+# Self-healing: kill a replica's VM and watch the agent bring it back.
+WEB_NODE=$(ps_of prod/web | awk '/^prod-web-0 / {print $2}')
+N=${WEB_NODE#n}
+PID=$(nap "$N" ps | awk '/^prod-web-0 / {print $3}')
+kill -9 "$PID" 2>/dev/null || true
+restarted() { ps_of prod/web | grep "^prod-web-0 " | grep -q " running .* yes  *[1-9]"; }
+if wait_for 40 restarted; then ok "a killed replica is restarted and healthy again"; else fail "a killed replica is restarted and healthy again"; ps_of prod/web; fi
+
+# A node goes away: its replicas move after the grace period.
+ps_of >"$WORK/before-down.log"
+check "n3 runs replicas before it goes down" " n3 " "$WORK/before-down.log"
+stop_napd 3
+moved() { ! ps_of | grep -q " n3 " && healthy prod/web 3; }
+if wait_for 90 moved; then ok "replicas on a dead node are rescheduled elsewhere"; else fail "replicas on a dead node are rescheduled elsewhere"; ps_of; fi
+ps_of prod/db >"$WORK/db-after.log"
+if [ "$(awk '/^prod-/ {print $2}' "$WORK/db-after.log" | tr '\n' ' ')" = "n2 " ]; then
+    ok "rescheduling doesn't stack db onto the one zone-b node left"
+else
+    fail "rescheduling doesn't stack db onto the one zone-b node left"
+fi
+start_napd 3
+wait_for 60 peers_alive 3 2 || true
+
+u root svc scale prod/web 1 >/dev/null
+gone() { placed prod/web 1 && ! nap 1 ps | grep -q "^prod-web-[12] .*running" && ! nap 2 ps | grep -q "^prod-web-[12] .*running"; }
+if wait_for 40 gone; then ok "scaling down stops the extra replicas"; else fail "scaling down stops the extra replicas"; fi
+u root svc rm prod/nowhere >/dev/null 2>&1 || true
 
 echo "revocation"
 "$BIN/nap" mesh revoke --ca "$WORK/ca" n3 >/dev/null

@@ -107,8 +107,85 @@ nap svc scale prod/api 5
 nap svc rm prod/api
 ```
 
-Deploying needs `deploy` on the namespace. For now the control plane only
-records services; placing and running replicas comes with the scheduler.
+Deploying needs `deploy` on the namespace.
+
+## Scheduling and self-healing
+
+The Paxos leader runs the scheduler every 2 seconds and after every change.
+It places each missing replica on a node and writes the assignments
+through Paxos like any other change, so placement is decided once and
+every control node agrees on it. Replica `N` of `prod/api` runs as the VM
+`prod-api-N`.
+
+```sh
+nap svc ps                    # every replica you may see: node, state, health, restarts, address
+nap svc ps prod/api
+```
+
+**How a node is chosen.** Nodes are first filtered, then scored.
+
+The filters:
+- The node must be alive.
+- It must match one of the `--placement` selectors, if the service has any.
+- It must have enough memory left. CPUs may be promised 4 times over.
+- Every required affinity rule must hold, including other services'
+  anti-affinity toward this one.
+
+The score, highest first:
+- Preferred rules count first.
+- `--spread` favors tag values with fewer replicas.
+- Fewer replicas of this service on the node is better.
+- Less memory in use is better.
+- Ties go to the alphabetically first node name, so the choice is
+  deterministic.
+
+Nodes report their capacity, from `/proc/meminfo` and their CPU count,
+in their gossip record.
+
+**Affinity.** A rule names a service and a topology: `node`, or a node tag
+such as `zone`. The default is `node`.
+
+| Flag | Means |
+|---|---|
+| `--spread zone` | Spread replicas evenly across zones |
+| `--affinity prod/db` | Only on nodes running `prod/db` |
+| `--affinity prod/db@zone` | Only in zones where `prod/db` runs |
+| `--anti-affinity prod/db` | Never on a node running `prod/db`; `--anti-affinity prod/api` on `prod/api` itself means one per node |
+| `--anti-affinity prod/batch@zone` | Never in a zone where `prod/batch` runs |
+| `--prefer-affinity …`, `--prefer-anti-affinity …` | The same, as preferences that never block placement |
+
+Required anti-affinity holds both ways. If `prod/batch` must stay away
+from `prod/db`, then `prod/db` won't land next to an already placed
+`prod/batch` either, whichever was placed first. A replica that no node can
+take stays unplaced and shows up missing from `nap svc ps`. The scheduler
+retries on every pass.
+
+**Node agents.** Every node's napd runs an agent. It long-polls the
+control API with the node's certificate, and only ever gets its own
+assignments.
+- **Starting:** it starts each assigned replica from
+  `~/.catnap/rootfs/<image>`. Use `nap image push` to get images onto
+  nodes.
+- **Restarting:** it restarts replicas by `--restart` policy (`always`,
+  `on-failure`, `never`), backing off from 1 to 30 seconds. A replica that
+  fails its health check three times in a row (a TCP connect, or an HTTP
+  GET expecting 2xx with `--health-path`) is restarted too.
+- **Updating:** when a service's spec changes, its replicas restart with
+  the new spec. Changes roll out all at once; staged rollouts are a job for
+  something like Temporal on top of this API.
+- **Cleaning up:** replicas no longer assigned to the node are stopped and
+  removed.
+
+If the control plane can't be reached, the agent keeps running what it
+was last told to. Replica status (state, health, restarts, address)
+travels in the node's gossip record. That's where `nap svc ps` gets it,
+and how the scheduler learns about it.
+
+**Node failure.** When SWIM declares a node down, its replicas stay
+assigned to it for the grace period (`napd --reschedule-after`, 30 seconds
+by default), then move to other nodes under the same rules. A node that
+leaves the mesh altogether (for example, revoked) loses its replicas at
+once.
 
 ## How it stays consistent
 
@@ -143,3 +220,7 @@ records services; placing and running replicas comes with the scheduler.
   That's fine for control-plane volumes, but not forever.
 - **Seed nodes on restart.** Restarted nodes rejoin through `--join`, so
   give every node at least one other member to join.
+- **No rolling updates.** A changed spec restarts every replica at once.
+- **Images aren't pulled.** The scheduler doesn't check that a node has a
+  service's image; a replica on a node without it reports `no-image`. Push
+  images to the nodes a service may run on.

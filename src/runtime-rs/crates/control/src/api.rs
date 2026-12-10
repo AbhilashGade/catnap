@@ -22,6 +22,7 @@ use crate::pki::{self, CONTROL_NAME};
 use crate::rebac::{Obj, Tuple};
 use crate::replica::Replica;
 use crate::state::{Command, Principal, ServiceSpec};
+use catnet::mesh::identity::InstanceStatus;
 
 const MAX_LINE: u64 = 4 << 20;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -32,7 +33,7 @@ pub enum Request {
     Whoami,
     Status,
     Deploy {
-        spec: ServiceSpec,
+        spec: Box<ServiceSpec>,
     },
     Delete {
         name: String,
@@ -54,6 +55,18 @@ pub enum Request {
         #[serde(default)]
         object: Option<String>,
     },
+    /// For node agents: this node's assignments, once more than `since`
+    /// entries are applied (waits up to 25 s).
+    Assignments {
+        #[serde(default)]
+        since: u64,
+    },
+    /// Replicas of the services the caller may view, with what their
+    /// nodes report about them.
+    Instances {
+        #[serde(default)]
+        service: Option<String>,
+    },
     /// Whether `subject` (default: the caller) has `permission` on `object`.
     Check {
         object: String,
@@ -67,6 +80,26 @@ pub enum Request {
 pub struct ServiceView {
     pub spec: ServiceSpec,
     pub version: u64,
+}
+
+/// One replica a node should run.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Assignment {
+    /// VM name.
+    pub id: String,
+    pub spec: ServiceSpec,
+    /// The spec's version; a change means restart with the new spec.
+    pub version: u64,
+}
+
+/// A replica and how it's doing.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InstanceView {
+    pub id: String,
+    pub service: String,
+    pub node: String,
+    /// From the node's gossip; `None` until it reports.
+    pub status: Option<InstanceStatus>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -94,6 +127,13 @@ pub enum Response {
     Check {
         allowed: bool,
     },
+    Assignments {
+        applied: u64,
+        items: Vec<Assignment>,
+    },
+    Instances {
+        instances: Vec<InstanceView>,
+    },
     Error {
         message: String,
     },
@@ -102,9 +142,14 @@ pub enum Response {
 /// Decides whether a certificate serial has been revoked.
 pub type Revoked = Arc<dyn Fn(u64) -> bool + Send + Sync>;
 
+/// What nodes report about their replicas, by VM name.
+pub type Observed =
+    Arc<dyn Fn() -> std::collections::HashMap<String, InstanceStatus> + Send + Sync>;
+
 pub struct Server {
     replica: Arc<Replica>,
     revoked: Revoked,
+    observed: Observed,
 }
 
 impl Server {
@@ -113,11 +158,16 @@ impl Server {
         tls: rustls::ServerConfig,
         replica: Arc<Replica>,
         revoked: Revoked,
+        observed: Observed,
     ) -> Result<()> {
         let listener = TcpListener::bind(listen)
             .await
             .with_context(|| format!("binding the control API on {listen}"))?;
-        let server = Arc::new(Self { replica, revoked });
+        let server = Arc::new(Self {
+            replica,
+            revoked,
+            observed,
+        });
         let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(tls));
         info!(%listen, "control API listening");
         tokio::spawn(async move {
@@ -259,6 +309,52 @@ impl Server {
                     }),
                 })
             }
+            Request::Assignments { since } => {
+                if who.subject.ty != "node" {
+                    bail!("only nodes fetch assignments");
+                }
+                r.wait_applied(since, Duration::from_secs(25)).await;
+                let (applied, items) = r.read(|state, _| {
+                    let items = state
+                        .instances
+                        .iter()
+                        .filter(|(_, i)| i.node == who.subject.id)
+                        .filter_map(|(id, i)| {
+                            let svc = state.services.get(&i.service)?;
+                            Some(Assignment {
+                                id: id.clone(),
+                                spec: svc.spec.clone(),
+                                version: svc.version,
+                            })
+                        })
+                        .collect();
+                    (state.applied, items)
+                });
+                Ok(Response::Assignments { applied, items })
+            }
+            Request::Instances { service } => {
+                let observed = (self.observed)();
+                Ok(Response::Instances {
+                    instances: r.read(|state, schema| {
+                        state
+                            .instances
+                            .iter()
+                            .filter(|(_, i)| service.as_ref().is_none_or(|s| *s == i.service))
+                            .filter(|(_, i)| {
+                                state
+                                    .allowed(schema, who, &Obj::new("service", &i.service), "view")
+                                    .unwrap_or(false)
+                            })
+                            .map(|(id, i)| InstanceView {
+                                id: id.clone(),
+                                service: i.service.clone(),
+                                node: i.node.clone(),
+                                status: observed.get(id).cloned(),
+                            })
+                            .collect()
+                    }),
+                })
+            }
             Request::Check {
                 object,
                 permission,
@@ -277,6 +373,7 @@ impl Server {
                     let as_subject = Principal {
                         admin: subject == who.subject && who.admin,
                         subject,
+                        system: false,
                     };
                     state.allowed(schema, &as_subject, &object, &permission)
                 })?;

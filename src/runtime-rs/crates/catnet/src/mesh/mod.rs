@@ -64,7 +64,14 @@ pub struct MeshConfig {
     /// Userspace WireGuard command, used when the kernel has no WireGuard;
     /// the interface name is appended (e.g. `wireguard-go -f`).
     pub wg_userspace: Option<Vec<String>>,
+    /// Certificate tag that says where a node is (default `zone`). Gossip
+    /// and fetches prefer peers with the same value.
+    pub locality: Option<String>,
 }
+
+/// Share of anti-entropy rounds spent on a peer in the node's own zone,
+/// when there is one. The rest go anywhere, so zones still converge.
+const LOCAL_SYNC_PERCENT: u8 = 75;
 
 /// What else a node announces in its record besides its VMs: shares,
 /// held content and its Nix key. Implemented by [`crate::files::Files`].
@@ -72,6 +79,12 @@ pub trait Announce: Send + Sync {
     fn shares(&self) -> Vec<crate::share::ShareManifest>;
     fn held(&self) -> Vec<String>;
     fn nix_key(&self) -> Option<String>;
+    fn capacity(&self) -> Option<identity::Capacity> {
+        None
+    }
+    fn instances(&self) -> Vec<identity::InstanceStatus> {
+        Vec::new()
+    }
     /// Fires when any of the above changes.
     fn changes(&self) -> tokio::sync::watch::Receiver<u64>;
 }
@@ -188,6 +201,8 @@ pub struct Mesh {
     reconcile: Notify,
     swim: mpsc::Sender<Input>,
     announce: Option<Arc<dyn Announce>>,
+    /// Slots SWIM currently counts as members.
+    swim_known: Mutex<std::collections::HashSet<u8>>,
     /// Bumped whenever the member table has been applied.
     updates: tokio::sync::watch::Sender<u64>,
     _userspace: Mutex<Option<tokio::process::Child>>,
@@ -208,6 +223,8 @@ fn own_body(
         shares: announce.map(|a| a.shares()).unwrap_or_default(),
         held: announce.map(|a| a.held()).unwrap_or_default(),
         nix_key: announce.and_then(|a| a.nix_key()),
+        capacity: announce.and_then(|a| a.capacity()),
+        instances: announce.map(|a| a.instances()).unwrap_or_default(),
     }
 }
 
@@ -297,6 +314,7 @@ impl Mesh {
             reconcile: Notify::new(),
             swim: swim_tx,
             announce,
+            swim_known: Mutex::new(std::collections::HashSet::new()),
             updates: tokio::sync::watch::channel(0).0,
             _userspace: Mutex::new(userspace),
             config,
@@ -321,6 +339,7 @@ impl Mesh {
 
         tokio::spawn(Arc::clone(&mesh).swim_loop(swim_rx, Arc::clone(&swim_socket)));
         tokio::spawn(Arc::clone(&mesh).swim_receive(swim_socket));
+        tokio::spawn(Arc::clone(&mesh).announce_loop());
         tokio::spawn(Arc::clone(&mesh).serve(sync_listener));
         tokio::spawn(Arc::clone(&mesh).serve(join_listener));
         tokio::spawn(Arc::clone(&mesh).reconcile_loop());
@@ -464,15 +483,24 @@ impl Mesh {
         }
     }
 
-    /// Anti-entropy: swap state with one random live member.
+    /// Anti-entropy: swap state with one live member, usually one in this
+    /// node's zone.
     async fn sync_loop(self: Arc<Self>) {
         loop {
             tokio::time::sleep(SYNC_EVERY).await;
-            let candidates = self.live_tunnels();
+            let [coin, index] = identity::random::<2>();
+            let live: Vec<MemberView> = self.members().into_iter().filter(|m| m.alive).collect();
+            let local: Vec<&MemberView> = live.iter().filter(|m| self.is_local(m)).collect();
+            let candidates: Vec<&MemberView> =
+                if !local.is_empty() && coin % 100 < LOCAL_SYNC_PERCENT {
+                    local
+                } else {
+                    live.iter().collect()
+                };
             if candidates.is_empty() {
                 continue;
             }
-            let pick = candidates[usize::from(identity::random::<1>()[0]) % candidates.len()];
+            let pick = candidates[usize::from(index) % candidates.len()].tunnel_ip;
             let addr = SocketAddr::from((pick, self.cluster.gossip_port + 1));
             if let Err(err) = self.exchange(addr).await {
                 debug!(%addr, "sync failed: {err:#}");
@@ -524,8 +552,17 @@ impl Mesh {
             }
             if changed {
                 // A new VM should be reachable from other nodes right away,
-                // not after anti-entropy happens to pick each of them.
-                for ip in self.live_tunnels() {
+                // not after anti-entropy happens to pick each of them. Every
+                // peer in this zone hears at once; other zones get one copy
+                // each and spread it among themselves.
+                let live: Vec<(Ipv4Addr, Option<String>)> = self
+                    .members()
+                    .into_iter()
+                    .filter(|m| m.alive)
+                    .map(|m| (m.tunnel_ip, self.zone_of(&m).map(String::from)))
+                    .collect();
+                let seed = identity::random::<8>();
+                for ip in push_targets(self.locality(), &live, &seed) {
                     let mesh = Arc::clone(&self);
                     tokio::spawn(async move {
                         let addr = SocketAddr::from((ip, mesh.cluster.gossip_port + 1));
@@ -538,13 +575,24 @@ impl Mesh {
         }
     }
 
-    fn live_tunnels(&self) -> Vec<Ipv4Addr> {
-        let table = self.table.lock().expect("table lock");
-        table
-            .members()
-            .filter(|m| m.alive)
-            .filter_map(|m| self.cluster.tunnel_ip(m.record.cert.body.slot).ok())
-            .collect()
+    /// Keeps announcing to members SWIM doesn't know yet. The first
+    /// announce goes out as soon as a member's record arrives, usually
+    /// before its WireGuard peer is set up, so it's often lost; and SWIM
+    /// only probes members it knows. Until SWIM knows a member, nothing
+    /// would notice it going down.
+    async fn announce_loop(self: Arc<Self>) {
+        loop {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            let known = self.swim_known.lock().expect("swim lock").clone();
+            for m in self.members() {
+                let slot = m.record.cert.body.slot;
+                if !known.contains(&slot) {
+                    let _ = self
+                        .swim
+                        .try_send(Input::Announce(self.swim_id(m.tunnel_ip, 0)));
+                }
+            }
+        }
     }
 
     async fn swim_receive(self: Arc<Self>, socket: Arc<UdpSocket>) {
@@ -611,6 +659,14 @@ impl Mesh {
                     continue;
                 };
                 let slot = ip.octets()[3];
+                {
+                    let mut known = self.swim_known.lock().expect("swim lock");
+                    if alive {
+                        known.insert(slot);
+                    } else {
+                        known.remove(&slot);
+                    }
+                }
                 let node = self
                     .table
                     .lock()
@@ -727,8 +783,31 @@ impl Mesh {
             .is_some_and(|c| c.body.serials.contains(&serial))
     }
 
+    /// The underlay address peers reach this node at.
+    pub fn advertise(&self) -> SocketAddr {
+        self.config.advertise
+    }
+
     pub fn cluster(&self) -> &Cluster {
         &self.cluster
+    }
+
+    /// This node's locality: the value of its locality tag.
+    pub fn locality(&self) -> Option<&str> {
+        let tag = self.config.locality.as_deref().unwrap_or("zone");
+        self.cert.body.tags.get(tag).map(String::as_str)
+    }
+
+    fn zone_of<'a>(&self, member: &'a MemberView) -> Option<&'a str> {
+        let tag = self.config.locality.as_deref().unwrap_or("zone");
+        member.record.cert.body.tags.get(tag).map(String::as_str)
+    }
+
+    /// Whether a member is in this node's zone.
+    pub fn is_local(&self, member: &MemberView) -> bool {
+        let tag = self.config.locality.as_deref().unwrap_or("zone");
+        self.locality()
+            .is_some_and(|z| member.record.cert.body.tags.get(tag).map(String::as_str) == Some(z))
     }
 
     /// Every member, live or not.
@@ -847,12 +926,28 @@ async fn setup_wireguard(
     // socket is ready; give it a moment instead of failing the start.
     let mut result = Ok(());
     for attempt in 0..30 {
-        result = run
-            .cmd(
+        // A userspace implementation that has died leaves a socket nobody
+        // answers; don't wait on it forever.
+        if let Some(c) = child.as_mut() {
+            if let Ok(Some(status)) = c.try_wait() {
+                result = Err(anyhow::anyhow!(
+                    "the userspace WireGuard process exited ({status})"
+                ));
+                break;
+            }
+        }
+        result = match tokio::time::timeout(
+            Duration::from_secs(5),
+            run.cmd(
                 "wg",
                 &["set", wg, "private-key", &key, "listen-port", &port],
-            )
-            .await;
+            ),
+        )
+        .await
+        {
+            Ok(r) => r,
+            Err(_) => Err(anyhow::anyhow!("`wg set {wg}` didn't answer")),
+        };
         if result.is_ok() || child.is_none() {
             break;
         }
@@ -882,6 +977,29 @@ async fn setup_wireguard(
     Ok(child)
 }
 
+/// Who hears about a change of ours right away: every live peer in our zone,
+/// plus one (picked with `seed`) in each other zone. Nodes without a zone
+/// count as their own zone, so they are always told.
+fn push_targets(
+    own: Option<&str>,
+    live: &[(Ipv4Addr, Option<String>)],
+    seed: &[u8; 8],
+) -> Vec<Ipv4Addr> {
+    let mut out = Vec::new();
+    let mut zones: BTreeMap<&str, Vec<Ipv4Addr>> = BTreeMap::new();
+    for (ip, zone) in live {
+        match zone.as_deref() {
+            Some(z) if Some(z) != own => zones.entry(z).or_default().push(*ip),
+            _ => out.push(*ip),
+        }
+    }
+    for (i, members) in zones.values().enumerate() {
+        let pick = usize::from(seed[i % seed.len()]) % members.len();
+        out.push(members[pick]);
+    }
+    out
+}
+
 async fn read_frame<T: for<'de> Deserialize<'de>>(
     r: &mut (impl AsyncReadExt + Unpin),
 ) -> Result<T> {
@@ -899,4 +1017,89 @@ async fn write_frame(w: &mut (impl AsyncWriteExt + Unpin), value: &impl Serializ
     w.write_all(&bytes).await?;
     w.flush().await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Announcing to a member's address (bump 0) reaches its real identity.
+    #[test]
+    fn swim_join_reports_member_up() {
+        fn foca(
+            ip: [u8; 4],
+            bump: u64,
+        ) -> foca::Foca<NodeId, foca::PostcardCodec, rand::rngs::StdRng, foca::NoCustomBroadcast>
+        {
+            foca::Foca::new(
+                NodeId {
+                    addr: SocketAddr::from((Ipv4Addr::from(ip), 7946)),
+                    bump,
+                },
+                foca::Config::new_wan(NonZeroU32::new(64).unwrap()),
+                <rand::rngs::StdRng as rand::SeedableRng>::seed_from_u64(1),
+                foca::PostcardCodec,
+            )
+        }
+        let mut a = foca([10, 89, 0, 1], 100);
+        let mut b = foca([10, 89, 0, 2], 200);
+        let (mut ra, mut rb) = (
+            foca::AccumulatingRuntime::new(),
+            foca::AccumulatingRuntime::new(),
+        );
+        a.announce(
+            NodeId {
+                addr: "10.89.0.2:7946".parse().unwrap(),
+                bump: 0,
+            },
+            &mut ra,
+        )
+        .unwrap();
+        let mut ups = Vec::new();
+        for _ in 0..4 {
+            while let Some((_, data)) = ra.to_send() {
+                b.handle_data(&data, &mut rb).unwrap();
+            }
+            while let Some((_, data)) = rb.to_send() {
+                a.handle_data(&data, &mut ra).unwrap();
+            }
+            while let Some(n) = ra.to_notify() {
+                ups.push(format!("a: {n:?}"));
+            }
+            while let Some(n) = rb.to_notify() {
+                ups.push(format!("b: {n:?}"));
+            }
+        }
+        assert!(ups.iter().any(|u| u.starts_with("a: MemberUp")), "{ups:?}");
+    }
+
+    #[test]
+    fn pushes_reach_the_whole_zone_and_one_node_per_other_zone() {
+        let ip = |n| Ipv4Addr::new(10, 89, 0, n);
+        let live = vec![
+            (ip(2), Some("fra".to_string())),
+            (ip(3), Some("fra".to_string())),
+            (ip(4), Some("ams".to_string())),
+            (ip(5), Some("ams".to_string())),
+            (ip(6), Some("ams".to_string())),
+            (ip(7), Some("nyc".to_string())),
+            (ip(8), None),
+        ];
+        let out = push_targets(Some("fra"), &live, &[1; 8]);
+        assert!(
+            out.contains(&ip(2)) && out.contains(&ip(3)),
+            "all of fra: {out:?}"
+        );
+        assert!(out.contains(&ip(8)), "zoneless nodes are always told");
+        assert_eq!(
+            out.iter()
+                .filter(|i| [ip(4), ip(5), ip(6)].contains(i))
+                .count(),
+            1
+        );
+        assert!(out.contains(&ip(7)));
+        assert_eq!(out.len(), 5);
+        // Without a zone of our own, other zones still get one copy each.
+        assert_eq!(push_targets(None, &live, &[0; 8]).len(), 4);
+    }
 }

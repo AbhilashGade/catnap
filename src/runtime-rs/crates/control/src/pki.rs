@@ -220,7 +220,14 @@ pub fn principal(cert: &CertificateDer<'_>) -> Result<(Principal, u64)> {
     );
     let admin = subject.ty == "user" && uris.iter().any(|u| u == ADMIN_URI);
     let serial = u64::try_from(&x.serial).context("certificate serial out of range")?;
-    Ok((Principal { subject, admin }, serial))
+    Ok((
+        Principal {
+            subject,
+            admin,
+            system: false,
+        },
+        serial,
+    ))
 }
 
 fn provider() -> Arc<rustls::crypto::CryptoProvider> {

@@ -7,7 +7,7 @@ use anyhow::{Context, Result, bail};
 use catnap_types::Paths;
 use clap::{Args, Subcommand};
 use control::api::{Client, ClientConfig, Request, Response};
-use control::state::{Health, Port, Restart, ServiceSpec};
+use control::state::{Affinity, Health, Port, Restart, ServiceSpec};
 
 #[derive(Args)]
 pub struct LoginArgs {
@@ -31,6 +31,8 @@ pub enum SvcCmd {
     Deploy(Box<DeployArgs>),
     /// Services you may see
     Ls,
+    /// Replicas: where each runs and how it's doing
+    Ps { service: Option<String> },
     /// Delete a service
     Rm { name: String },
     /// Change a service's replica count
@@ -75,6 +77,22 @@ pub struct DeployArgs {
     allow: Vec<String>,
     #[arg(long, conflicts_with = "allow")]
     no_egress: bool,
+    /// Spread replicas evenly across this node tag's values (e.g. zone)
+    #[arg(long, value_name = "TAG")]
+    spread: Option<String>,
+    /// Only run on nodes where SERVICE runs; @TOPOLOGY widens "where" to a
+    /// node tag, e.g. prod/db@zone (repeatable)
+    #[arg(long, value_name = "SERVICE[@TOPOLOGY]")]
+    affinity: Vec<String>,
+    /// Never run where SERVICE runs (repeatable; prod/api@node for one per node)
+    #[arg(long, value_name = "SERVICE[@TOPOLOGY]")]
+    anti_affinity: Vec<String>,
+    /// Prefer, but don't require, running where SERVICE runs (repeatable)
+    #[arg(long, value_name = "SERVICE[@TOPOLOGY]")]
+    prefer_affinity: Vec<String>,
+    /// Prefer, but don't require, staying away from SERVICE (repeatable)
+    #[arg(long, value_name = "SERVICE[@TOPOLOGY]")]
+    prefer_anti_affinity: Vec<String>,
     #[arg(short, long, value_name = "KEY=VALUE")]
     env: Vec<String>,
     #[arg(last = true)]
@@ -239,6 +257,26 @@ fn spec_from_args(a: DeployArgs) -> Result<ServiceSpec> {
         }),
         egress,
         allow: a.allow,
+        spread: a.spread,
+        affinity: [
+            (&a.affinity, false, true),
+            (&a.anti_affinity, true, true),
+            (&a.prefer_affinity, false, false),
+            (&a.prefer_anti_affinity, true, false),
+        ]
+        .into_iter()
+        .flat_map(|(list, anti, required)| {
+            list.iter().map(move |r| {
+                let (service, topology) = r.split_once('@').unwrap_or((r, "node"));
+                Affinity {
+                    service: service.into(),
+                    topology: topology.into(),
+                    anti,
+                    required,
+                }
+            })
+        })
+        .collect(),
     })
 }
 
@@ -247,7 +285,38 @@ pub fn svc(paths: &Paths, cmd: SvcCmd) -> Result<()> {
         SvcCmd::Deploy(a) => {
             let spec = spec_from_args(*a)?;
             spec.validate()?;
-            message(call(paths, Request::Deploy { spec })?)
+            message(call(
+                paths,
+                Request::Deploy {
+                    spec: Box::new(spec),
+                },
+            )?)
+        }
+        SvcCmd::Ps { service } => {
+            let Response::Instances { instances } = call(paths, Request::Instances { service })?
+            else {
+                bail!("unexpected response from the control plane");
+            };
+            println!(
+                "{:<32} {:<16} {:<12} {:<8} {:>8}  ADDRESS",
+                "REPLICA", "NODE", "STATE", "HEALTHY", "RESTARTS"
+            );
+            for i in instances {
+                let (state, healthy, restarts, ip) = match &i.status {
+                    Some(s) => (
+                        s.state.clone(),
+                        if s.healthy { "yes" } else { "no" },
+                        s.restarts.to_string(),
+                        s.ip.map_or_else(|| "-".into(), |ip| ip.to_string()),
+                    ),
+                    None => ("pending".into(), "-", "-".into(), "-".into()),
+                };
+                println!(
+                    "{:<32} {:<16} {:<12} {:<8} {:>8}  {ip}",
+                    i.id, i.node, state, healthy, restarts
+                );
+            }
+            Ok(())
         }
         SvcCmd::Rm { name } => message(call(paths, Request::Delete { name })?),
         SvcCmd::Scale { name, replicas } => {

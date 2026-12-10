@@ -79,6 +79,14 @@ struct Args {
     /// Most share content this node keeps before it stops fetching (K, M, G suffixes)
     #[arg(long, value_name = "SIZE", default_value = "20G", value_parser = parse_size)]
     share_quota: u64,
+    /// Node certificate tag that says where a node is. Gossip, fetches and
+    /// the scheduler's spreading prefer peers with the same value.
+    #[arg(long, value_name = "TAG", default_value = "zone", requires = "mesh")]
+    locality: String,
+    /// On control nodes: move replicas off a node that has been down this
+    /// many seconds
+    #[arg(long, value_name = "SECONDS", default_value_t = 30, requires = "mesh")]
+    reschedule_after: u64,
     /// Where a control node serves the control API (default: the advertised
     /// address and the cluster's control port)
     #[arg(long, value_name = "IP:PORT", requires = "mesh")]
@@ -116,11 +124,17 @@ fn socket_addr(text: &str, default_port: u16) -> Result<std::net::SocketAddr> {
 }
 
 #[cfg(target_os = "linux")]
+mod agent;
+#[cfg(target_os = "linux")]
+mod node;
+
+#[cfg(target_os = "linux")]
 struct NetworkParts {
     network: Option<Arc<catnet::Network>>,
     mesh: Option<Arc<catnet::mesh::Mesh>>,
     files: Option<Arc<catnet::files::Files>>,
     control: Option<Arc<control::replica::Replica>>,
+    announce: Option<Arc<node::NodeAnnounce>>,
 }
 
 #[cfg(target_os = "linux")]
@@ -136,6 +150,7 @@ async fn start_network(args: &Args, paths: &Paths) -> Result<NetworkParts> {
             mesh: None,
             files: None,
             control: None,
+            announce: None,
         });
     }
     let id = args.mesh.as_deref().map(Identity::load).transpose()?;
@@ -176,6 +191,7 @@ async fn start_network(args: &Args, paths: &Paths) -> Result<NetworkParts> {
             mesh: None,
             files: Some(files),
             control: None,
+            announce: None,
         });
     };
     let dir = args.mesh.clone().expect("mesh dir");
@@ -204,18 +220,21 @@ async fn start_network(args: &Args, paths: &Paths) -> Result<NetworkParts> {
         advertise,
         join,
         wg_userspace,
+        locality: Some(args.locality.clone()),
     };
-    let announce: Arc<dyn Announce> = files.clone();
+    let node_announce = node::NodeAnnounce::new(Arc::clone(&files));
+    let announce: Arc<dyn Announce> = node_announce.clone();
     let mesh = Mesh::start(config, id, Arc::clone(&network), Some(announce))
         .await
         .context("joining the mesh")?;
     files.attach_mesh(Arc::clone(&mesh)).await?;
-    let control = start_control(args, paths, &mesh, advertise).await?;
+    let control = start_control(args, paths, &mesh, advertise, &node_announce).await?;
     Ok(NetworkParts {
         network: Some(network),
         mesh: Some(mesh),
         files: Some(files),
         control,
+        announce: Some(node_announce),
     })
 }
 
@@ -226,6 +245,7 @@ async fn start_control(
     paths: &Paths,
     mesh: &Arc<catnet::mesh::Mesh>,
     advertise: std::net::SocketAddr,
+    announce: &Arc<node::NodeAnnounce>,
 ) -> Result<Option<Arc<control::replica::Replica>>> {
     use control::replica::{Peers, Replica};
     let cluster = mesh.cluster().clone();
@@ -265,13 +285,19 @@ async fn start_control(
         .control_listen
         .unwrap_or_else(|| std::net::SocketAddr::from((advertise.ip(), cluster.control_port)));
     let crl_mesh = Arc::clone(mesh);
+    let (obs_mesh, obs_node) = (Arc::clone(mesh), Arc::clone(announce));
     control::api::Server::start(
         listen,
         tls,
         Arc::clone(&replica),
         Arc::new(move |serial| crl_mesh.revoked(serial)),
+        Arc::new(move || node::observed(&obs_mesh, &obs_node)),
     )
     .await?;
+    replica.start_scheduler(
+        node::MeshNodes::new(Arc::clone(mesh)),
+        Duration::from_secs(args.reschedule_after),
+    );
     Ok(Some(replica))
 }
 
@@ -375,6 +401,7 @@ async fn main() -> Result<()> {
         mesh,
         files,
         control,
+        announce,
     } = start_network(&args, &paths).await?;
     #[cfg(not(target_os = "linux"))]
     if args.network || args.mesh.is_some() || args.nix_cache {
@@ -393,6 +420,19 @@ async fn main() -> Result<()> {
         #[cfg(target_os = "linux")]
         control,
     });
+    // Every node with a control plane to talk to runs the replicas it's assigned.
+    #[cfg(target_os = "linux")]
+    if let (Some(mesh), Some(announce), Some(dir)) = (&daemon.mesh, &announce, &args.mesh) {
+        if !mesh.cluster().control.is_empty() {
+            let agent = agent::Agent::start(
+                Arc::clone(&daemon),
+                Arc::clone(mesh),
+                dir,
+                daemon.paths.root().join("rootfs"),
+            )?;
+            announce.set_agent(agent);
+        }
+    }
     let mut sigterm = signal(SignalKind::terminate())?;
     let mut sigint = signal(SignalKind::interrupt())?;
     loop {

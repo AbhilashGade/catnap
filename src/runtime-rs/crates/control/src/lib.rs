@@ -10,5 +10,6 @@ pub mod api;
 pub mod pki;
 pub mod rebac;
 pub mod replica;
+pub mod sched;
 pub mod state;
 pub mod storage;

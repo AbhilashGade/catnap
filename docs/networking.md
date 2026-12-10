@@ -223,5 +223,7 @@ proxy under test are the real ones.
 
 `tests/net/mesh.sh` does the same for the mesh with three namespaces as three
 nodes. It checks membership, cross-host traffic by group, shares, images,
-files between VMs, the Nix cache, overlay source filtering, and revocation.
+files between VMs, the Nix cache, the control plane (logins, permissions,
+Paxos failover and catch-up, revoked users), overlay source filtering, and
+revocation.
 Point `WG_USERSPACE` at a userspace WireGuard if the kernel has none.

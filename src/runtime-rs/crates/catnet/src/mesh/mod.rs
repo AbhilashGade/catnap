@@ -717,6 +717,20 @@ impl Mesh {
         }
     }
 
+    /// Whether the CA has revoked this certificate serial (nodes and users
+    /// share one serial space).
+    pub fn revoked(&self, serial: u64) -> bool {
+        self.crl
+            .lock()
+            .expect("crl lock")
+            .as_ref()
+            .is_some_and(|c| c.body.serials.contains(&serial))
+    }
+
+    pub fn cluster(&self) -> &Cluster {
+        &self.cluster
+    }
+
     /// Every member, live or not.
     pub fn members(&self) -> Vec<MemberView> {
         let table = self.table.lock().expect("table lock");
@@ -829,12 +843,22 @@ async fn setup_wireguard(
     std::fs::write(&key_path, format!("{}\n", id.keys.wg))?;
     let port = id.cluster.wg_port.to_string();
     let key = key_path.to_string_lossy().into_owned();
-    let result = run
-        .cmd(
-            "wg",
-            &["set", wg, "private-key", &key, "listen-port", &port],
-        )
-        .await;
+    // A userspace implementation creates the interface before its control
+    // socket is ready; give it a moment instead of failing the start.
+    let mut result = Ok(());
+    for attempt in 0..30 {
+        result = run
+            .cmd(
+                "wg",
+                &["set", wg, "private-key", &key, "listen-port", &port],
+            )
+            .await;
+        if result.is_ok() || child.is_none() {
+            break;
+        }
+        debug!(attempt, "WireGuard isn't ready yet");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
     let _ = std::fs::remove_file(&key_path);
     result?;
     run.cmd(

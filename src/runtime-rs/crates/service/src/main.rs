@@ -79,6 +79,10 @@ struct Args {
     /// Most share content this node keeps before it stops fetching (K, M, G suffixes)
     #[arg(long, value_name = "SIZE", default_value = "20G", value_parser = parse_size)]
     share_quota: u64,
+    /// Where a control node serves the control API (default: the advertised
+    /// address and the cluster's control port)
+    #[arg(long, value_name = "IP:PORT", requires = "mesh")]
+    control_listen: Option<std::net::SocketAddr>,
     /// Userspace WireGuard command for kernels without WireGuard, e.g.
     /// "wireguard-go -f"; the interface name is appended.
     #[arg(long, value_name = "COMMAND", requires = "mesh")]
@@ -116,6 +120,7 @@ struct NetworkParts {
     network: Option<Arc<catnet::Network>>,
     mesh: Option<Arc<catnet::mesh::Mesh>>,
     files: Option<Arc<catnet::files::Files>>,
+    control: Option<Arc<control::replica::Replica>>,
 }
 
 #[cfg(target_os = "linux")]
@@ -130,6 +135,7 @@ async fn start_network(args: &Args, paths: &Paths) -> Result<NetworkParts> {
             network: None,
             mesh: None,
             files: None,
+            control: None,
         });
     }
     let id = args.mesh.as_deref().map(Identity::load).transpose()?;
@@ -169,6 +175,7 @@ async fn start_network(args: &Args, paths: &Paths) -> Result<NetworkParts> {
             network: Some(network),
             mesh: None,
             files: Some(files),
+            control: None,
         });
     };
     let dir = args.mesh.clone().expect("mesh dir");
@@ -203,11 +210,69 @@ async fn start_network(args: &Args, paths: &Paths) -> Result<NetworkParts> {
         .await
         .context("joining the mesh")?;
     files.attach_mesh(Arc::clone(&mesh)).await?;
+    let control = start_control(args, paths, &mesh, advertise).await?;
     Ok(NetworkParts {
         network: Some(network),
         mesh: Some(mesh),
         files: Some(files),
+        control,
     })
+}
+
+/// On a control slot: the Paxos replica and the control API.
+#[cfg(target_os = "linux")]
+async fn start_control(
+    args: &Args,
+    paths: &Paths,
+    mesh: &Arc<catnet::mesh::Mesh>,
+    advertise: std::net::SocketAddr,
+) -> Result<Option<Arc<control::replica::Replica>>> {
+    use control::replica::{Peers, Replica};
+    let cluster = mesh.cluster().clone();
+    let slot = mesh.cert().body.slot;
+    if !cluster.is_control(slot) {
+        return Ok(None);
+    }
+    let dir = args.mesh.as_deref().expect("mesh dir");
+    let ca_pem = cluster
+        .x509_ca
+        .as_deref()
+        .context("cluster.json has no X.509 CA (nap mesh x509)")?;
+    let read = |name: &str| {
+        fs::read_to_string(dir.join(name)).with_context(|| {
+            format!("reading {name}; reissue this node's certificate with a CA that has an X.509 certificate")
+        })
+    };
+    let tls = control::pki::server_config(ca_pem, &read("node.crt.pem")?, &read("node.key.pem")?)?;
+    let mut addrs = std::collections::BTreeMap::new();
+    for &s in &cluster.control {
+        addrs.insert(
+            u64::from(s),
+            std::net::SocketAddr::from((cluster.tunnel_ip(s)?, cluster.paxos_port())),
+        );
+    }
+    let state_dir = paths.root().join("control");
+    create_private_dir(&state_dir)?;
+    let replica = Replica::start(
+        Peers {
+            me: u64::from(slot),
+            addrs,
+        },
+        &state_dir.join("paxos.journal"),
+    )
+    .await?;
+    let listen = args
+        .control_listen
+        .unwrap_or_else(|| std::net::SocketAddr::from((advertise.ip(), cluster.control_port)));
+    let crl_mesh = Arc::clone(mesh);
+    control::api::Server::start(
+        listen,
+        tls,
+        Arc::clone(&replica),
+        Arc::new(move |serial| crl_mesh.revoked(serial)),
+    )
+    .await?;
+    Ok(Some(replica))
 }
 
 #[cfg(target_os = "linux")]
@@ -274,6 +339,10 @@ struct Daemon {
     mesh: Option<Arc<catnet::mesh::Mesh>>,
     #[cfg(target_os = "linux")]
     files: Option<Arc<catnet::files::Files>>,
+    /// The control-plane replica, on control nodes.
+    #[cfg(target_os = "linux")]
+    #[allow(dead_code)]
+    control: Option<Arc<control::replica::Replica>>,
 }
 
 #[tokio::main]
@@ -305,6 +374,7 @@ async fn main() -> Result<()> {
         network,
         mesh,
         files,
+        control,
     } = start_network(&args, &paths).await?;
     #[cfg(not(target_os = "linux"))]
     if args.network || args.mesh.is_some() || args.nix_cache {
@@ -320,6 +390,8 @@ async fn main() -> Result<()> {
         mesh,
         #[cfg(target_os = "linux")]
         files,
+        #[cfg(target_os = "linux")]
+        control,
     });
     let mut sigterm = signal(SignalKind::terminate())?;
     let mut sigint = signal(SignalKind::interrupt())?;

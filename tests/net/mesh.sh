@@ -60,6 +60,8 @@ touch "$WORK/vmlinux"
 ip netns add cm-wan
 ip netns exec cm-wan ip link add sw type bridge
 ip netns exec cm-wan ip link set sw up
+# Users reach the control API from the switch's own address.
+ip netns exec cm-wan ip addr add 192.0.2.254/24 dev sw
 for n in $NODES; do
     ip netns add "cm-n$n"
     ip link add "cm-n$n-up" type veth peer name "cm-sw$n"
@@ -78,7 +80,7 @@ nap() { # NODE ARGS...
 }
 
 echo "certificate authority"
-"$BIN/nap" mesh init "$WORK/ca" >/dev/null
+"$BIN/nap" mesh init "$WORK/ca" --control 1,2,3 >/dev/null
 "$BIN/nap" mesh issue --ca "$WORK/ca" --name n1 --slot 1 --tag zone=a --group web --out "$WORK/mesh1" >/dev/null
 "$BIN/nap" mesh issue --ca "$WORK/ca" --name n2 --slot 2 --tag zone=b --group web --out "$WORK/mesh2" >/dev/null
 "$BIN/nap" mesh issue --ca "$WORK/ca" --name n3 --slot 3 --tag zone=b --out "$WORK/mesh3" >/dev/null
@@ -99,16 +101,23 @@ echo "# tampered" >>"$WORK/nixstore1$P_BAD/lib/libidn2.la"
 
 export CATNAP_FIRECRACKER="$WORK/firecracker" CATNAP_FIRECRACKER_KERNEL="$WORK/vmlinux" \
     CATNAP_AGENT=/bin/true RUST_BACKTRACE=0 RUST_LOG=info,catnet=debug
-WG_ARGS=""
-for n in $NODES; do
-    join=""
-    [ "$n" != 1 ] && join="--join 192.0.2.1"
-    set -- --mesh "$WORK/mesh$n" --advertise "192.0.2.$n" --dns-upstream 192.0.2.254:53 $join
+start_napd() { # NODE
+    n=$1
+    # Every node knows another member to rejoin through after a restart.
+    join=1
+    [ "$n" = 1 ] && join=2
+    set -- --mesh "$WORK/mesh$n" --advertise "192.0.2.$n" --dns-upstream 192.0.2.254:53 --join "192.0.2.$join"
     if [ -n "${WG_USERSPACE:-}" ]; then set -- "$@" --wg-userspace "$WG_USERSPACE"; fi
     [ "$n" != 3 ] && set -- "$@" --nix-cache --nix-store "local?root=$WORK/nixstore$n"
-    CATNAP_HOME="$WORK/home$n" ip netns exec "cm-n$n" "$BIN/napd" "$@" >"$WORK/napd$n.log" 2>&1 &
+    CATNAP_HOME="$WORK/home$n" ip netns exec "cm-n$n" "$BIN/napd" "$@" >>"$WORK/napd$n.log" 2>&1 &
     echo $! >"$WORK/n$n.pid"
-done
+}
+stop_napd() { # NODE
+    pid=$(cat "$WORK/n$1.pid")
+    kill "$pid"
+    while kill -0 "$pid" 2>/dev/null; do sleep 0.1; done
+}
+for n in $NODES; do start_napd "$n"; done
 
 peers_alive() { [ "$(nap "$1" peers | grep -c " alive ")" -eq "$2" ]; }
 echo "membership"
@@ -235,6 +244,61 @@ check "n2 got it from n1's store" "fetched from a peer's Nix store" "$WORK/napd2
 check "a NAR that doesn't match its signed hash is refused" "bad:fail" "$L"
 check "NAR fetch failure is logged" "NAR doesn't match its hash" "$WORK/napd2.log"
 check "clients that don't trust the node's key refuse its paths" "wrongkey:fail" "$L"
+
+echo "control plane"
+"$BIN/nap" mesh issue-user --ca "$WORK/ca" --name root --admin --out "$WORK/u-root" >/dev/null
+"$BIN/nap" mesh issue-user --ca "$WORK/ca" --name bob --out "$WORK/u-bob" >/dev/null
+"$BIN/nap" mesh issue-user --ca "$WORK/ca" --name carol --out "$WORK/u-carol" >/dev/null
+u() { # USER ARGS...: nap as a user, from outside the mesh
+    who=$1; shift
+    CATNAP_HOME="$WORK/client-$who" ip netns exec cm-wan "$BIN/nap" "$@"
+}
+for who in root bob carol; do
+    u "$who" login --cert-dir "$WORK/u-$who" --control 192.0.2.1 --control 192.0.2.2 --control 192.0.2.3 >"$WORK/login-$who.log" 2>&1 || true
+done
+check "an administrator logs in with a CA-issued certificate" "user:root (administrator)" "$WORK/login-root.log"
+check "a plain user logs in" "user:bob" "$WORK/login-bob.log"
+has_leader() { u root control status | grep -q "leader slot"; }
+if wait_for 20 has_leader; then ok "the control nodes elect a Paxos leader"; else fail "the control nodes elect a Paxos leader"; fi
+deploy() { u "$1" svc deploy --name "$2" --image tiny --replicas "${3:-1}" -- /bin/sleep 1000; }
+if deploy bob prod/api >"$WORK/deny.log" 2>&1; then
+    fail "a user without a relationship can't deploy"
+else
+    check "a user without a relationship can't deploy" "may not deploy namespace:prod" "$WORK/deny.log"
+fi
+u root rel add group:ops#member@user:bob 'namespace:prod#deployer@group:ops#member' >/dev/null
+if deploy bob prod/api 2 >"$WORK/deploy.log" 2>&1; then ok "deploying through a group relationship"; else fail "deploying through a group relationship"; cat "$WORK/deploy.log"; fi
+if u bob rel add namespace:prod#owner@user:bob >/dev/null 2>&1; then
+    fail "a deployer can't make himself owner"
+else
+    ok "a deployer can't make himself owner"
+fi
+u bob rel check service:prod/api deploy >"$WORK/check.log" 2>&1 || true
+u bob rel check namespace:prod manage >>"$WORK/check.log" 2>&1 || true
+check "bob may deploy prod/api" "^allowed" "$WORK/check.log"
+check "bob may not manage prod" "^denied" "$WORK/check.log"
+u carol svc ls >"$WORK/carol.log" 2>&1 || true
+u bob svc ls >"$WORK/bob.log" 2>&1 || true
+check "bob sees the service" "prod/api" "$WORK/bob.log"
+if grep -q "prod/api" "$WORK/carol.log"; then fail "carol doesn't see a namespace she has no access to"; else ok "carol doesn't see a namespace she has no access to"; fi
+
+LEADER=$(u root control status | sed -n 's/.*leader slot \([0-9]*\).*/\1/p')
+stop_napd "$LEADER"
+if u bob svc scale prod/api 3 >"$WORK/scale.log" 2>&1; then ok "writes go on with the Paxos leader (n$LEADER) down"; else fail "writes go on with the Paxos leader (n$LEADER) down"; cat "$WORK/scale.log"; fi
+start_napd "$LEADER"
+CATNAP_HOME="$WORK/client-only$LEADER" ip netns exec cm-wan "$BIN/nap" login --cert-dir "$WORK/u-root" --control "192.0.2.$LEADER" >/dev/null 2>&1 || true
+caught_up() { CATNAP_HOME="$WORK/client-only$LEADER" ip netns exec cm-wan "$BIN/nap" svc ls | grep -q "prod/api .* 3 "; }
+if wait_for 40 caught_up; then ok "the restarted replica catches up from its journal and peers"; else fail "the restarted replica catches up from its journal and peers"; fi
+
+ip netns exec cm-wan curl -s -m 2 -o /dev/null -w 'paxos:%{http_code}\n' http://192.0.2.1:7949/ >"$WORK/paxosport.log" 2>&1 || true
+check "Paxos isn't reachable outside the tunnel" "paxos:000" "$WORK/paxosport.log"
+
+"$BIN/nap" mesh revoke --ca "$WORK/ca" user:bob >/dev/null
+for n in $NODES; do cp "$WORK/ca/crl.json" "$WORK/mesh$n/crl.json"; done
+refused() { ! u bob whoami >/dev/null 2>&1; }
+if wait_for 20 refused; then ok "a revoked user certificate is refused"; else fail "a revoked user certificate is refused"; fi
+u root whoami >"$WORK/root-after.log" 2>&1 || true
+check "other users are unaffected" "user:root" "$WORK/root-after.log"
 
 echo "overlay source filtering"
 # n3 is a valid member. It speaks for its own subnet (10.88.3.0/24) inside

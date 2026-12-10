@@ -13,6 +13,7 @@ use anyhow::{Context, Result, bail};
 use catnap_types::{Paths, Request, Response, VmSpec};
 use clap::{Args, Parser, Subcommand};
 
+mod ctl;
 mod exec;
 mod mesh;
 mod mount;
@@ -66,6 +67,19 @@ enum Cmd {
     /// Send VM root filesystems to other nodes
     #[command(subcommand)]
     Image(share::ImageCmd),
+    /// Save credentials for the control plane (from `nap mesh issue-user`)
+    Login(ctl::LoginArgs),
+    /// Who the control plane thinks you are
+    Whoami,
+    /// Control plane status
+    #[command(subcommand)]
+    Control(ctl::ControlCmd),
+    /// Services: replicated VMs the control plane schedules
+    #[command(subcommand)]
+    Svc(ctl::SvcCmd),
+    /// Relationships that decide who may do what (ReBAC)
+    #[command(subcommand)]
+    Rel(ctl::RelCmd),
 }
 
 #[derive(Args)]
@@ -152,6 +166,11 @@ fn run_cli() -> Result<ExitCode> {
         Cmd::Peers => mesh::peers(&paths)?,
         Cmd::Share(cmd) => share::share(&paths, cmd)?,
         Cmd::Image(cmd) => share::image(&paths, cmd)?,
+        Cmd::Login(a) => ctl::login(&paths, a)?,
+        Cmd::Whoami => ctl::whoami(&paths)?,
+        Cmd::Control(cmd) => ctl::control(&paths, cmd)?,
+        Cmd::Svc(cmd) => ctl::svc(&paths, cmd)?,
+        Cmd::Rel(cmd) => ctl::rel(&paths, cmd)?,
         Cmd::Stop { name, force } => {
             request(
                 &paths,

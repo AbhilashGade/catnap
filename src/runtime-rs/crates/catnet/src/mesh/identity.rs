@@ -148,9 +148,32 @@ pub struct Cluster {
     pub tunnel: String,
     pub wg_port: u16,
     pub gossip_port: u16,
+    /// Slots of the nodes that run the control plane's Paxos replicas.
+    #[serde(default)]
+    pub control: Vec<u8>,
+    /// TCP port of the control API on control nodes.
+    #[serde(default = "default_control_port")]
+    pub control_port: u16,
+    /// The CA as an X.509 certificate (PEM), for the control API's mTLS.
+    /// Same key as `ca`.
+    #[serde(default)]
+    pub x509_ca: Option<String>,
+}
+
+fn default_control_port() -> u16 {
+    7443
 }
 
 impl Cluster {
+    /// TCP port the control replicas talk Paxos on, inside the tunnel.
+    pub fn paxos_port(&self) -> u16 {
+        self.gossip_port + 3
+    }
+
+    pub fn is_control(&self, slot: u8) -> bool {
+        self.control.contains(&slot)
+    }
+
     pub fn ca_key(&self) -> Result<VerifyingKey> {
         VerifyingKey::from_bytes(&unhex::<32>(&self.ca)?).context("bad CA key in cluster.json")
     }
@@ -187,6 +210,18 @@ impl Cluster {
         self.ca_key()?;
         self.overlay()?;
         self.tunnel()?;
+        let mut slots = self.control.clone();
+        slots.sort_unstable();
+        slots.dedup();
+        ensure!(slots.len() == self.control.len(), "control slots repeat");
+        ensure!(
+            self.control.iter().all(|s| (1..=254).contains(s)),
+            "control slots must be 1-254"
+        );
+        ensure!(
+            self.control.is_empty() || self.control.len() >= 3,
+            "a control plane needs at least 3 nodes, so it survives losing one"
+        );
         Ok(())
     }
 }
@@ -403,6 +438,13 @@ pub struct CaKey {
     pub secret: String,
 }
 
+impl CaKey {
+    /// The ed25519 seed.
+    pub fn seed(&self) -> Result<[u8; 32]> {
+        unhex::<32>(&self.secret)
+    }
+}
+
 /// A node's private keys (`node.key.json`).
 #[derive(Serialize, Deserialize)]
 pub struct NodeKeys {
@@ -454,6 +496,9 @@ pub fn init_ca(
         tunnel: tunnel.into(),
         wg_port,
         gossip_port,
+        control: Vec::new(),
+        control_port: default_control_port(),
+        x509_ca: None,
     };
     cluster.validate()?;
     Ok((

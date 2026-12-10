@@ -88,6 +88,12 @@ host's Nix store to VMs and to other nodes, and VMs exchange files within
 their groups at `http://host.catnap/`. See
 [Files, images and Nix](docs/files.md).
 
+A mesh can run a control plane: Paxos-replicated desired state on three or
+more control nodes, users authenticated with CA-issued certificates over
+mutual TLS, and relationship-based access control (`nap rel add
+'namespace:prod#deployer@group:ops#member'`) checked on every write. See
+[Control plane](docs/control-plane.md).
+
 ## Hypervisor and architecture selection
 
 libkrun remains the default on macOS and Linux x86_64/ARM64. Choose another

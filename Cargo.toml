@@ -6,6 +6,8 @@ members = [
     "src/runtime-rs/crates/hypervisor",
     "src/runtime-rs/crates/shim",
     "src/runtime-rs/crates/service",
+    "src/runtime-rs/crates/catnet",
+    "src/runtime-rs/crates/control",
     "src/tools/nap",
     "src/tools/catnap-index",
 ]
@@ -34,6 +36,8 @@ tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 hypervisor = { path = "src/runtime-rs/crates/hypervisor", default-features = false }
 krun-ffi = { path = "src/libs/krun-ffi" }
 catnap-types = { path = "src/libs/catnap-types" }
+catnet = { path = "src/runtime-rs/crates/catnet" }
+control = { path = "src/runtime-rs/crates/control" }
 
 [profile.release]
 lto = "thin"

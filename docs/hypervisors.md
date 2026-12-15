@@ -10,6 +10,13 @@ backend per VM with `nap run --hypervisor`; the choice is persisted in
 | `firecracker` | Linux KVM on x86_64/aarch64, `/dev/kvm` | Host architecture | Temporary ext4 image |
 | `qemu-riscv64` | Linux; KVM on a riscv64 host or TCG emulation elsewhere | riscv64 | Temporary ext4 image |
 | `cloud-hypervisor` | Experimental: riscv64 Linux/KVM, AIA and Smstateen | riscv64 | Temporary ext4 image |
+| `wasm-kernel` | Linux with Node 24 (no KVM needed) | aarch64, emulated | Temporary ext4 image |
+
+GPU support differs by backend. libkrun offers virtio-gpu with Venus
+(`--gpu`), and wasm-kernel offers Vulkan over WebGPU (`--gpu`). Firecracker, QEMU and Cloud Hypervisor pass host PCI devices
+through with VFIO (`--gpu-device`). Firecracker and Cloud Hypervisor can
+also forward CUDA calls to a SCUDA server over vsock (`--gpu-remote`). See [gpu.md](gpu.md). The `wasm-kernel`
+backend is described in [wasm-kernel.md](wasm-kernel.md).
 
 Firecracker does not support RISC-V. Cloud Hypervisor's RISC-V support is
 experimental and hardware-specific; QEMU is the portable RISC-V development
@@ -140,11 +147,15 @@ logs, the guest agent, `nap exec`, workload exit codes, and orderly/forced stop.
 It deliberately rejects explicit port mappings and unknown directory shares.
 
 - No `nap mount`, remote rclone mounts, or live directory hotplugging yet.
-- No transparent libkrun-style networking or `-p/--publish` yet; the VMs boot
-  without a network interface.
+- No `-p/--publish`. Without `--net` the VMs boot with no network
+  interface. With `napd --network` and `--net`, `--allow` or `--no-egress`,
+  they get a TAP device on napd's bridge with NAT and egress policy (see
+  [networking.md](networking.md)).
 - One agent vsock listener per VM.
+- No virtio-gpu (`--gpu`). Use VFIO passthrough (`--gpu-device`) instead.
 - Temporary image-root changes are not copied back to the host directory.
 
 Use libkrun when you need the existing virtio-fs, mount, or TSI networking
-features. Kernel/KVM boot integration requires a compatible Linux host; macOS
+features; use these backends with `--net` when outbound traffic must be
+controlled. Kernel/KVM boot integration requires a compatible Linux host; macOS
 CI performs compile and configuration tests only.

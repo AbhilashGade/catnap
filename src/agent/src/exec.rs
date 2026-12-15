@@ -135,6 +135,7 @@ fn command(req: &ExecRequest) -> Command {
             cmd.env(key, value);
         }
     }
+    crate::gpu_remote::apply_env(&mut cmd, &req.env);
     if let Some(dir) = &req.workdir {
         cmd.current_dir(dir);
     }

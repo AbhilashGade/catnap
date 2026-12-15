@@ -25,7 +25,11 @@ cleanup() {
         ip netns del "$ns" 2>/dev/null
     done
     [ -n "$CREATED_KVM" ] && rm -f /dev/kvm
-    [ -n "${KEEP:-}" ] && echo "kept $WORK" || rm -rf "$WORK"
+    if [ -n "${KEEP:-}" ]; then
+        echo "kept $WORK"
+    else
+        rm -rf "$WORK"
+    fi
 }
 trap cleanup EXIT INT TERM
 

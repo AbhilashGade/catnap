@@ -1,7 +1,7 @@
 #!/bin/sh
 # End-to-end test of napd --mesh without KVM: three network namespaces play
 # three hosts on one underlay, each running napd with its own certificate.
-# Needs what run.sh needs, plus `wg` and a WireGuard implementation: the
+# Needs what run.sh needs, plus Nix, `wg` and a WireGuard implementation: the
 # kernel module, or a userspace one given as WG_USERSPACE, e.g.
 #
 #   sudo WG_USERSPACE="boringtun-cli -f --disable-drop-privileges" tests/net/mesh.sh
@@ -34,7 +34,11 @@ cleanup() {
     done
     rm -f /var/run/wireguard/cnwg1.sock /var/run/wireguard/cnwg2.sock /var/run/wireguard/cnwg3.sock
     [ -n "$CREATED_KVM" ] && rm -f /dev/kvm
-    [ -n "${KEEP:-}" ] && echo "kept $WORK" || rm -rf "$WORK"
+    if [ -n "${KEEP:-}" ]; then
+        echo "kept $WORK"
+    else
+        rm -rf "$WORK"
+    fi
 }
 trap cleanup EXIT INT TERM
 
@@ -91,13 +95,32 @@ else
 fi
 
 # Nix stores: n1 serves a small store with one deliberately corrupted path,
-# n2 starts empty and has to get everything from n1.
-P_GOOD=/nix/store/275h385vig1sqzaf3a098ywm5vdbnvqv-user-environment
-P_BAD=/nix/store/hxcmad417fd8ql9ylx96xpak7da06yiv-libidn2-2.3.8
+# n2 starts empty and has to get everything from n1. Build tiny unsigned paths
+# locally so neither this store nor the wrong-key check depends on a binary cache.
+cat >"$WORK/good.nix" <<'EOF'
+let
+  ref = derivation {
+    name = "catnap-test-reference";
+    system = builtins.currentSystem;
+    builder = "/bin/sh";
+    args = [ "-c" "echo reference > $out" ];
+  };
+in derivation {
+  name = "catnap-test-good";
+  system = builtins.currentSystem;
+  builder = "/bin/sh";
+  args = [ "-c" "echo ${ref} > $out" ];
+}
+EOF
+P_GOOD=$(nix-build --option build-users-group "" --option sandbox false --no-out-link "$WORK/good.nix")
+P_REF=$(nix-store -q --references "$P_GOOD")
+mkdir "$WORK/bad"
+echo "original" >"$WORK/bad/data"
+P_BAD=$(nix-store --add "$WORK/bad")
 NIX="nix --extra-experimental-features nix-command"
 $NIX copy --no-check-sigs --to "local?root=$WORK/nixstore1" "$P_GOOD" "$P_BAD" 2>/dev/null
-chmod u+w "$WORK/nixstore1$P_BAD/lib" "$WORK/nixstore1$P_BAD/lib/libidn2.la"
-echo "# tampered" >>"$WORK/nixstore1$P_BAD/lib/libidn2.la"
+chmod u+w "$WORK/nixstore1$P_BAD" "$WORK/nixstore1$P_BAD/data"
+echo "# tampered" >>"$WORK/nixstore1$P_BAD/data"
 
 export CATNAP_FIRECRACKER="$WORK/firecracker" CATNAP_FIRECRACKER_KERNEL="$WORK/vmlinux" \
     CATNAP_AGENT=/bin/true RUST_BACKTRACE=0 RUST_LOG=info,catnet=debug
@@ -149,7 +172,9 @@ seen_web2() { nap 1 peers | grep -q "web2"; }
 wait_for 20 seen_web2 || fail "web2's record reached n1"
 vm 1 web1 --group web -- /bin/sh -c "
     getent hosts web2.catnap | sed 's/^/name:/'
-    curl -s -m 5 -o /dev/null -w 'group:%{http_code}\\n' http://web2.catnap:8000/
+    # n2 may need a gossip round to learn web1 and open their shared group.
+    curl -s -m 3 --retry 10 --retry-delay 1 --retry-all-errors \
+        -o /dev/null -w 'group:%{http_code}\\n' http://web2.catnap:8000/
     curl -s -m 3 -o /dev/null -w 'nogroup:%{http_code}\\n' http://$LONE_IP:8000/"
 L="$WORK/web1.log"
 check "remote VM name resolves" "name:10.88.2." "$L"
@@ -235,7 +260,7 @@ vm 2 nixvm --no-egress -- /bin/sh -c "
     $NIXVM --to 'local?root=$WORK/vmstore2' --option trusted-public-keys 'other:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=' $P_GOOD >/dev/null 2>&1 && echo wrongkey:ok || echo wrongkey:fail"
 L="$WORK/nixvm.log"
 check "a VM with no egress installs a path (and its closure) through its node" "good:ok" "$L"
-if [ -e "$WORK/vmstore/nix/store/${P_GOOD#/nix/store/}" ] && [ -e "$WORK/vmstore/nix/store/0f8vm1qx122pkdqc77km07dbhhzn5c8w-env-manifest.nix" ]; then
+if [ -e "$WORK/vmstore$P_GOOD" ] && [ -e "$WORK/vmstore$P_REF" ]; then
     ok "the path and its reference are in the VM's store"
 else
     fail "the path and its reference are in the VM's store"
@@ -374,8 +399,8 @@ start_napd 3
 wait_for 60 peers_alive 3 2 || true
 
 u root svc scale prod/web 1 >/dev/null
-gone() { placed prod/web 1 && ! nap 1 ps | grep -q "^prod-web-[12] .*running" && ! nap 2 ps | grep -q "^prod-web-[12] .*running"; }
-if wait_for 40 gone; then ok "scaling down stops the extra replicas"; else fail "scaling down stops the extra replicas"; fi
+scaled_down() { placed prod/web 1 && ! nap 1 ps | grep -q "^prod-web-[12] .*running" && ! nap 2 ps | grep -q "^prod-web-[12] .*running"; }
+if wait_for 40 scaled_down; then ok "scaling down stops the extra replicas"; else fail "scaling down stops the extra replicas"; fi
 u root svc rm prod/nowhere >/dev/null 2>&1 || true
 
 echo "revocation"

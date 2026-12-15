@@ -113,6 +113,7 @@ fn parse_size(text: &str) -> Result<u64, String> {
 }
 
 /// `IP` or `IP:PORT`, with `default_port` for the first form.
+#[cfg(target_os = "linux")]
 fn socket_addr(text: &str, default_port: u16) -> Result<std::net::SocketAddr> {
     if let Ok(addr) = text.parse() {
         return Ok(addr);

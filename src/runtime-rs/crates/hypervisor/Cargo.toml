@@ -1,6 +1,6 @@
 [package]
 name = "hypervisor"
-description = "Hypervisor trait and VMM backends (libkrun, Firecracker, QEMU)"
+description = "Hypervisor trait and VMM backends (libkrun, Firecracker, QEMU, Cloud Hypervisor)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

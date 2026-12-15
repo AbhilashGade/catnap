@@ -7,7 +7,12 @@ HOST_ARCH ?= $(shell uname -m | sed 's/^arm64$$/aarch64/')
 HOST_OS ?= $(shell uname -s)
 GUEST_BUILDS := aarch64-unknown-linux-musl:aarch64 x86_64-unknown-linux-musl:x86_64 riscv64gc-unknown-linux-musl:riscv64
 
-.PHONY: all build check rootfs rootfs-x86_64 rootfs-riscv64 rootfs-ubuntu rclone clean
+# Pinned: the unkernel SDK's API is still changing between releases.
+UNKERNEL_VERSION ?= 0.3.0-261208-e33fa0c
+NODE_VERSION ?= 24
+WEBGPU_VERSION ?= 0.6.2
+
+.PHONY: all build check wasm-kernel rootfs rootfs-x86_64 rootfs-riscv64 rootfs-ubuntu rclone clean
 
 all: build
 
@@ -42,6 +47,13 @@ check:
 		target=$${guest%%:*}; \
 		(cd src/agent && $(CARGO) clippy --release --target $$target -- -D warnings); \
 	done
+
+# Node 24, the unkernel SDK (with its bundled kernel) and Dawn's WebGPU for
+# Node (wasm-kernel --gpu) for --hypervisor wasm-kernel.
+wasm-kernel:
+	mkdir -p $(BIN_DIR)/wasm-kernel
+	npm install --prefix $(BIN_DIR)/wasm-kernel --no-fund --no-audit \
+		unkernel@$(UNKERNEL_VERSION) node@$(NODE_VERSION) webgpu@$(WEBGPU_VERSION)
 
 rootfs:
 	src/tools/osbuilder/alpine-rootfs.sh $(ROOTFS) aarch64

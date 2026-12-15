@@ -6,14 +6,15 @@
 
 Linux microVMs on Apple Silicon and Linux hosts, managed from Rust. Backends
 include [libkrun](https://github.com/containers/libkrun), Firecracker, QEMU,
-and Cloud Hypervisor. The layout follows Kata Containers
+and Cloud Hypervisor, plus a Linux kernel compiled to WebAssembly that runs
+anywhere Node does. Guests can use a GPU. The layout follows Kata Containers
 (`src/libs`, `src/runtime-rs/crates`, `src/tools`).
 
 | Path | Contents |
 |---|---|
 | `src/libs/krun-ffi` | Hand-written FFI for the libkrun C API, linked from `/opt/homebrew/lib` (override with `LIBKRUN_LIB_DIR`) |
 | `src/libs/catnap-types` | VM spec, control protocol, state paths |
-| `src/runtime-rs/crates/hypervisor` | `Hypervisor` trait and backends: libkrun on macOS/Linux, Firecracker on Linux x86_64/ARM64, and QEMU or Cloud Hypervisor for RISC-V 64 |
+| `src/runtime-rs/crates/hypervisor` | `Hypervisor` trait and backends: libkrun on macOS/Linux, Firecracker on Linux x86_64/ARM64, QEMU or Cloud Hypervisor for RISC-V 64, and wasm-kernel (unkernel under Node) |
 | `src/runtime-rs/crates/shim` | `catnap-shim`: one process per VM, which becomes the VM |
 | `src/runtime-rs/crates/service` | `napd`: daemon listening on `~/.catnap/napd.sock` |
 | `src/agent` | `catnap-agent`: static Linux binary in the guest that runs the workload and handles stop and `exec` requests over vsock |
@@ -63,6 +64,36 @@ Guests reach the network through the host using libkrun's transparent socket
 impersonation (TSI). Publish a guest port with `-p HOST:GUEST`. Without `-p`,
 libkrun exposes every port the guest listens on.
 
+Firecracker, QEMU and Cloud Hypervisor guests get a network interface when
+napd runs with `--network`. Each VM gets an address on a host bridge, NAT, a
+DNS proxy and an egress policy:
+
+```sh
+sudo napd --network
+nap run --net --hypervisor firecracker --name web --rootfs ~/.catnap/rootfs/alpine -- wget -qO- example.com
+nap run --allow api.openai.com:443 --hypervisor firecracker --name agent --rootfs … -- ./agent
+nap run --no-egress --hypervisor firecracker --name box --rootfs … -- ./untrusted
+```
+
+VMs can't reach the cloud metadata address or spoof addresses, and reach
+each other only when they share a `--group`. Hosts can join a mesh
+(`napd --mesh`): WireGuard between nodes with CA-signed identities, gossip
+membership, and a VXLAN overlay so VMs on different hosts share groups and
+`<vm>.catnap` names. See [VM networking and egress control](docs/networking.md).
+
+Nodes hand each other files and VM images by tag (`nap share put --to
+zone=fra`, `nap image push`), verified against signed sha256 digests and
+fetched from whichever node already holds them. `napd --nix-cache` serves the
+host's Nix store to VMs and to other nodes, and VMs exchange files within
+their groups at `http://host.catnap/`. See
+[Files, images and Nix](docs/files.md).
+
+A mesh can run a control plane: Paxos-replicated desired state on three or
+more control nodes, users authenticated with CA-issued certificates over
+mutual TLS, and relationship-based access control (`nap rel add
+'namespace:prod#deployer@group:ops#member'`) checked on every write. See
+[Control plane](docs/control-plane.md).
+
 ## Hypervisor and architecture selection
 
 libkrun remains the default on macOS and Linux x86_64/ARM64. Choose another
@@ -85,9 +116,46 @@ $nap run --name ch --hypervisor cloud-hypervisor --rootfs ~/.catnap/rootfs/alpin
 
 The image-based backends support boot, logs, agent exec, exit codes, and stop.
 They cache unmodified base images (1 GiB default LRU-style limit), avoid a
-redundant rootfs clone, and reduce serial/vsock waits to speed warm boots. They
-currently do not support hot mounts or published network ports. See
+redundant rootfs clone, and reduce serial/vsock waits to speed warm boots. With
+`napd --network` they get networking with egress control (`--net`, `--allow`,
+`--no-egress`). They don't yet support hot mounts or published ports. See
 [hypervisor requirements and limitations](docs/hypervisors.md).
+
+## GPUs
+
+```sh
+# libkrun: virtio-gpu with Vulkan forwarded to the host GPU (Metal on Apple Silicon).
+$nap run --gpu --name vk --rootfs ~/.catnap/rootfs/ubuntu-26.04 -- vulkaninfo --summary
+
+# Firecracker: pass a whole NVIDIA GPU bound to vfio-pci through to the guest.
+$nap run --hypervisor firecracker --gpu-device 0000:01:00.0 --memory 16384 \
+    --name cuda --rootfs ~/.catnap/rootfs/ubuntu-cuda -- nvidia-smi
+
+# Stock Firecracker: forward CUDA calls over vsock to a SCUDA server on the host.
+$nap run --hypervisor firecracker --gpu-remote --name cuda --rootfs ~/.catnap/rootfs/ubuntu-scuda -- ./matmul
+```
+
+`--gpu-device` also works with QEMU and Cloud Hypervisor. Passthrough with
+Firecracker needs a Firecracker build that includes its VFIO support, which is
+still in review upstream; `--gpu-remote` works with stock Firecracker but is
+slower and covers only the CUDA calls SCUDA implements. See
+[GPUs in catnap guests](docs/gpu.md) for host setup, guest requirements and
+trade-offs.
+
+## Linux compiled to WebAssembly
+
+```sh
+make wasm-kernel   # Node 24 and the unkernel SDK, once
+$nap run --wasm --name hello --rootfs ~/.catnap/rootfs/alpine -- uname -a
+```
+
+`--wasm` (short for `--hypervisor wasm-kernel`) boots
+[unkernel](https://github.com/pithings/unkernel), a Linux kernel compiled
+to WebAssembly, under Node, with no KVM or hardware virtualization. The
+guest runs aarch64 programs on an emulated CPU and gets the usual agent,
+so `logs`, `exec`, `stop` and exit codes work. With `--gpu`, guest Vulkan
+runs on the host GPU through WebGPU. See
+[Linux compiled to WebAssembly](docs/wasm-kernel.md).
 
 ## Live file and spreadsheet search
 

@@ -32,7 +32,299 @@ struct Args {
     /// Signed catnap-shim binary. Defaults to the one next to napd.
     #[arg(long, env = "CATNAP_SHIM")]
     shim: Option<PathBuf>,
+    /// Give VMs started with `nap run --net` an interface on a host bridge,
+    /// with NAT, egress policy and a DNS proxy. Linux, as root.
+    #[arg(long)]
+    network: bool,
+    /// Subnet for VM addresses; the bridge takes the first address.
+    #[arg(
+        long,
+        value_name = "CIDR",
+        default_value = "10.88.0.0/24",
+        requires = "network"
+    )]
+    subnet: String,
+    /// DNS server the proxy forwards to. Defaults to the first nameserver in /etc/resolv.conf.
+    #[arg(long, value_name = "IP:PORT")]
+    dns_upstream: Option<std::net::SocketAddr>,
+    /// Join a multi-host mesh with the node files in DIR (from `nap mesh
+    /// issue`). VM addresses then come from the node's slot in the overlay,
+    /// and `--subnet` is ignored. Implies --network.
+    #[arg(long, value_name = "DIR")]
+    mesh: Option<PathBuf>,
+    /// Underlay address other nodes reach this one at, for WireGuard
+    /// (the cluster's WireGuard port is used if PORT is omitted).
+    #[arg(long, value_name = "IP[:PORT]", requires = "mesh")]
+    advertise: Option<String>,
+    /// Address the join service listens on. Defaults to the advertised IP.
+    #[arg(long, value_name = "IP", requires = "mesh")]
+    listen: Option<std::net::IpAddr>,
+    /// Join service of an existing member (`IP[:PORT]`); repeatable.
+    #[arg(long, value_name = "IP[:PORT]", requires = "mesh")]
+    join: Vec<String>,
+    /// Serve the host's Nix store as a binary cache to VMs (`http://host.catnap/nix`,
+    /// configured in their /etc/nix/nix.conf) and, in a mesh, to other nodes;
+    /// paths this node lacks are fetched from peers. Needs `nix` on the host.
+    #[arg(long)]
+    nix_cache: bool,
+    /// Nix store to serve (a `--store` URL), instead of /nix/store
+    #[arg(long, value_name = "STORE", requires = "nix_cache")]
+    nix_store: Option<String>,
+    /// Only ask peers with these tags for Nix paths (repeatable; default every peer)
+    #[arg(long, value_name = "SELECTOR", requires = "nix_cache")]
+    nix_from: Vec<String>,
+    /// Largest share this node fetches or accepts from a VM (K, M, G suffixes)
+    #[arg(long, value_name = "SIZE", default_value = "1G", value_parser = parse_size)]
+    share_max_size: u64,
+    /// Most share content this node keeps before it stops fetching (K, M, G suffixes)
+    #[arg(long, value_name = "SIZE", default_value = "20G", value_parser = parse_size)]
+    share_quota: u64,
+    /// Node certificate tag that says where a node is. Gossip, fetches and
+    /// the scheduler's spreading prefer peers with the same value.
+    #[arg(long, value_name = "TAG", default_value = "zone", requires = "mesh")]
+    locality: String,
+    /// On control nodes: move replicas off a node that has been down this
+    /// many seconds
+    #[arg(long, value_name = "SECONDS", default_value_t = 30, requires = "mesh")]
+    reschedule_after: u64,
+    /// Where a control node serves the control API (default: the advertised
+    /// address and the cluster's control port)
+    #[arg(long, value_name = "IP:PORT", requires = "mesh")]
+    control_listen: Option<std::net::SocketAddr>,
+    /// Userspace WireGuard command for kernels without WireGuard, e.g.
+    /// "wireguard-go -f"; the interface name is appended.
+    #[arg(long, value_name = "COMMAND", requires = "mesh")]
+    wg_userspace: Option<String>,
 }
+
+/// A byte count with an optional K, M or G (powers of 1024) suffix.
+fn parse_size(text: &str) -> Result<u64, String> {
+    let (digits, shift) = match text.as_bytes().last() {
+        Some(b'K' | b'k') => (&text[..text.len() - 1], 10),
+        Some(b'M' | b'm') => (&text[..text.len() - 1], 20),
+        Some(b'G' | b'g') => (&text[..text.len() - 1], 30),
+        _ => (text, 0),
+    };
+    digits
+        .parse::<u64>()
+        .ok()
+        .and_then(|n| n.checked_mul(1 << shift))
+        .ok_or_else(|| format!("{text:?} is not a size like 512M or 2G"))
+}
+
+/// `IP` or `IP:PORT`, with `default_port` for the first form.
+#[cfg(target_os = "linux")]
+fn socket_addr(text: &str, default_port: u16) -> Result<std::net::SocketAddr> {
+    if let Ok(addr) = text.parse() {
+        return Ok(addr);
+    }
+    let ip: std::net::IpAddr = text
+        .parse()
+        .with_context(|| format!("{text:?} is not IP or IP:PORT"))?;
+    Ok((ip, default_port).into())
+}
+
+#[cfg(target_os = "linux")]
+mod agent;
+#[cfg(target_os = "linux")]
+mod node;
+
+#[cfg(target_os = "linux")]
+struct NetworkParts {
+    network: Option<Arc<catnet::Network>>,
+    mesh: Option<Arc<catnet::mesh::Mesh>>,
+    files: Option<Arc<catnet::files::Files>>,
+    control: Option<Arc<control::replica::Replica>>,
+    announce: Option<Arc<node::NodeAnnounce>>,
+}
+
+#[cfg(target_os = "linux")]
+async fn start_network(args: &Args, paths: &Paths) -> Result<NetworkParts> {
+    use catnet::files::{Files, FilesConfig, NixConfig};
+    use catnet::mesh::{Announce, Identity, Mesh, MeshConfig};
+    if !args.network && args.mesh.is_none() {
+        if args.nix_cache {
+            bail!("--nix-cache needs --network or --mesh");
+        }
+        return Ok(NetworkParts {
+            network: None,
+            mesh: None,
+            files: None,
+            control: None,
+            announce: None,
+        });
+    }
+    let id = args.mesh.as_deref().map(Identity::load).transpose()?;
+    let config = match &id {
+        Some(id) => id.network_config(args.dns_upstream)?,
+        None => catnet::Config::new(Some(&args.subnet), args.dns_upstream)?,
+    };
+    let network = catnet::Network::start(config)
+        .await
+        .context("setting up VM networking (napd --network and --mesh need root)")?;
+    let node = match &id {
+        Some(id) => id.cert.body.name.clone(),
+        None => hostname(),
+    };
+    let files = Files::start(
+        FilesConfig {
+            dir: paths.root().join("files"),
+            images_dir: paths.root().join("rootfs"),
+            node,
+            max_size: args.share_max_size,
+            quota: args.share_quota,
+            nix: args.nix_cache.then(|| NixConfig {
+                store: args.nix_store.clone(),
+                from: if args.nix_from.is_empty() {
+                    vec!["*".into()]
+                } else {
+                    args.nix_from.clone()
+                },
+            }),
+        },
+        Arc::clone(&network),
+    )
+    .await
+    .context("starting the file service")?;
+    let Some(id) = id else {
+        return Ok(NetworkParts {
+            network: Some(network),
+            mesh: None,
+            files: Some(files),
+            control: None,
+            announce: None,
+        });
+    };
+    let dir = args.mesh.clone().expect("mesh dir");
+    let Some(advertise) = &args.advertise else {
+        bail!("--mesh needs --advertise IP[:PORT], the address other nodes reach this one at");
+    };
+    let advertise = socket_addr(advertise, id.cluster.wg_port)?;
+    let join = args
+        .join
+        .iter()
+        .map(|j| socket_addr(j, id.cluster.gossip_port))
+        .collect::<Result<Vec<_>>>()?;
+    let wg_userspace = match &args.wg_userspace {
+        Some(cmd) => {
+            let words: Vec<String> = cmd.split_whitespace().map(String::from).collect();
+            if words.is_empty() {
+                bail!("--wg-userspace is empty");
+            }
+            Some(words)
+        }
+        None => None,
+    };
+    let config = MeshConfig {
+        dir,
+        listen: args.listen.unwrap_or(advertise.ip()),
+        advertise,
+        join,
+        wg_userspace,
+        locality: Some(args.locality.clone()),
+    };
+    let node_announce = node::NodeAnnounce::new(Arc::clone(&files));
+    let announce: Arc<dyn Announce> = node_announce.clone();
+    let mesh = Mesh::start(config, id, Arc::clone(&network), Some(announce))
+        .await
+        .context("joining the mesh")?;
+    files.attach_mesh(Arc::clone(&mesh)).await?;
+    let control = start_control(args, paths, &mesh, advertise, &node_announce).await?;
+    Ok(NetworkParts {
+        network: Some(network),
+        mesh: Some(mesh),
+        files: Some(files),
+        control,
+        announce: Some(node_announce),
+    })
+}
+
+/// On a control slot: the Paxos replica and the control API.
+#[cfg(target_os = "linux")]
+async fn start_control(
+    args: &Args,
+    paths: &Paths,
+    mesh: &Arc<catnet::mesh::Mesh>,
+    advertise: std::net::SocketAddr,
+    announce: &Arc<node::NodeAnnounce>,
+) -> Result<Option<Arc<control::replica::Replica>>> {
+    use control::replica::{Peers, Replica};
+    let cluster = mesh.cluster().clone();
+    let slot = mesh.cert().body.slot;
+    if !cluster.is_control(slot) {
+        return Ok(None);
+    }
+    let dir = args.mesh.as_deref().expect("mesh dir");
+    let ca_pem = cluster
+        .x509_ca
+        .as_deref()
+        .context("cluster.json has no X.509 CA (nap mesh x509)")?;
+    let read = |name: &str| {
+        fs::read_to_string(dir.join(name)).with_context(|| {
+            format!("reading {name}; reissue this node's certificate with a CA that has an X.509 certificate")
+        })
+    };
+    let tls = control::pki::server_config(ca_pem, &read("node.crt.pem")?, &read("node.key.pem")?)?;
+    let mut addrs = std::collections::BTreeMap::new();
+    for &s in &cluster.control {
+        addrs.insert(
+            u64::from(s),
+            std::net::SocketAddr::from((cluster.tunnel_ip(s)?, cluster.paxos_port())),
+        );
+    }
+    let state_dir = paths.root().join("control");
+    create_private_dir(&state_dir)?;
+    let replica = Replica::start(
+        Peers {
+            me: u64::from(slot),
+            addrs,
+        },
+        &state_dir.join("paxos.journal"),
+    )
+    .await?;
+    let listen = args
+        .control_listen
+        .unwrap_or_else(|| std::net::SocketAddr::from((advertise.ip(), cluster.control_port)));
+    let crl_mesh = Arc::clone(mesh);
+    let (obs_mesh, obs_node) = (Arc::clone(mesh), Arc::clone(announce));
+    control::api::Server::start(
+        listen,
+        tls,
+        Arc::clone(&replica),
+        Arc::new(move |serial| crl_mesh.revoked(serial)),
+        Arc::new(move || node::observed(&obs_mesh, &obs_node)),
+    )
+    .await?;
+    replica.start_scheduler(
+        node::MeshNodes::new(Arc::clone(mesh)),
+        Duration::from_secs(args.reschedule_after),
+    );
+    Ok(Some(replica))
+}
+
+#[cfg(target_os = "linux")]
+fn hostname() -> String {
+    let raw = std::fs::read_to_string("/proc/sys/kernel/hostname").unwrap_or_default();
+    let name: String = raw
+        .trim()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    if catnap_types::validate_name(&name).is_ok() {
+        name
+    } else {
+        "node".into()
+    }
+}
+
+/// Backends that attach a VM to a TAP device on the bridge.
+const NETWORKED_BACKENDS: [&str; 3] = ["firecracker", "qemu-riscv64", "cloud-hypervisor"];
 
 struct Vm {
     spec: VmSpec,
@@ -53,6 +345,13 @@ impl Vm {
             memory_mib: self.spec.memory_mib,
             ports: self.spec.ports.clone(),
             command: self.spec.command_line(),
+            ip: self
+                .spec
+                .net
+                .as_ref()
+                .and_then(|n| n.assigned.as_ref())
+                .filter(|_| self.state.is_active())
+                .map(|a| a.ip),
         }
     }
 }
@@ -61,6 +360,16 @@ struct Daemon {
     paths: Paths,
     shim: PathBuf,
     vms: Mutex<HashMap<String, Vm>>,
+    #[cfg(target_os = "linux")]
+    network: Option<Arc<catnet::Network>>,
+    #[cfg(target_os = "linux")]
+    mesh: Option<Arc<catnet::mesh::Mesh>>,
+    #[cfg(target_os = "linux")]
+    files: Option<Arc<catnet::files::Files>>,
+    /// The control-plane replica, on control nodes.
+    #[cfg(target_os = "linux")]
+    #[allow(dead_code)]
+    control: Option<Arc<control::replica::Replica>>,
 }
 
 #[tokio::main]
@@ -72,7 +381,7 @@ async fn main() -> Result<()> {
         .init();
     let args = Args::parse();
     let paths = Paths::from_env().map_err(anyhow::Error::msg)?;
-    let shim = match args.shim {
+    let shim = match args.shim.clone() {
         Some(path) => path,
         None => std::env::current_exe()?.with_file_name("catnap-shim"),
     };
@@ -87,11 +396,44 @@ async fn main() -> Result<()> {
 
     let vms = load_vms(&paths);
     info!(count = vms.len(), "loaded microVMs from disk");
+    #[cfg(target_os = "linux")]
+    let NetworkParts {
+        network,
+        mesh,
+        files,
+        control,
+        announce,
+    } = start_network(&args, &paths).await?;
+    #[cfg(not(target_os = "linux"))]
+    if args.network || args.mesh.is_some() || args.nix_cache {
+        bail!("--network, --mesh and --nix-cache are only available on Linux");
+    }
     let daemon = Arc::new(Daemon {
         paths,
         shim,
         vms: Mutex::new(vms),
+        #[cfg(target_os = "linux")]
+        network,
+        #[cfg(target_os = "linux")]
+        mesh,
+        #[cfg(target_os = "linux")]
+        files,
+        #[cfg(target_os = "linux")]
+        control,
     });
+    // Every node with a control plane to talk to runs the replicas it's assigned.
+    #[cfg(target_os = "linux")]
+    if let (Some(mesh), Some(announce), Some(dir)) = (&daemon.mesh, &announce, &args.mesh) {
+        if !mesh.cluster().control.is_empty() {
+            let agent = agent::Agent::start(
+                Arc::clone(&daemon),
+                Arc::clone(mesh),
+                dir,
+                daemon.paths.root().join("rootfs"),
+            )?;
+            announce.set_agent(agent);
+        }
+    }
     let mut sigterm = signal(SignalKind::terminate())?;
     let mut sigint = signal(SignalKind::interrupt())?;
     loop {
@@ -113,6 +455,10 @@ async fn main() -> Result<()> {
     }
     info!("shutting down, stopping running microVMs");
     daemon.stop_all().await;
+    #[cfg(target_os = "linux")]
+    if let Some(mesh) = &daemon.mesh {
+        mesh.shutdown().await;
+    }
     let _ = fs::remove_file(&socket);
     Ok(())
 }
@@ -229,7 +575,7 @@ fn clone_tree(src: &Path, dst: &Path) -> Result<()> {
 fn uses_temporary_image_root(backend: Option<&str>) -> bool {
     matches!(
         backend,
-        Some("firecracker" | "qemu-riscv64" | "cloud-hypervisor")
+        Some("firecracker" | "qemu-riscv64" | "cloud-hypervisor" | "wasm-kernel")
     )
 }
 
@@ -274,18 +620,180 @@ impl Daemon {
             }),
             Request::Stop { name, force } => self.stop(&name, force).await.map(|()| Response::Ok),
             Request::Remove { name } => self.remove(&name).await.map(|()| Response::Ok),
+            Request::Peers => self.peers(),
+            Request::SharePut {
+                name,
+                path,
+                image,
+                to,
+                group,
+            } => self
+                .share_put(&name, &path, image, to, group)
+                .await
+                .map(|()| Response::Ok),
+            Request::ShareList => self.share_list(),
+            Request::ShareGet { spec, dest } => {
+                self.share_get(&spec, &dest).await.map(|()| Response::Ok)
+            }
+            Request::ShareRemove { name } => self.share_remove(&name).map(|()| Response::Ok),
         };
         result.unwrap_or_else(|err| Response::Error {
             message: format!("{err:#}"),
         })
     }
 
+    #[cfg(target_os = "linux")]
+    fn files(&self) -> Result<&Arc<catnet::files::Files>> {
+        self.files
+            .as_ref()
+            .context("shares need napd started with --network or --mesh")
+    }
+
+    async fn share_put(
+        &self,
+        name: &str,
+        path: &std::path::Path,
+        image: bool,
+        to: Vec<String>,
+        group: Option<String>,
+    ) -> Result<()> {
+        if !path.is_absolute() {
+            bail!("share paths must be absolute");
+        }
+        #[cfg(target_os = "linux")]
+        {
+            self.files()?.publish(name, path, image, to, group).await?;
+            Ok(())
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (name, image, to, group);
+            bail!("shares are only available on Linux")
+        }
+    }
+
+    fn share_list(&self) -> Result<Response> {
+        #[cfg(target_os = "linux")]
+        {
+            let shares = self
+                .files()?
+                .list()
+                .into_iter()
+                .map(|s| catnap_types::net::ShareInfo {
+                    publisher: s.publisher,
+                    name: s.manifest.name,
+                    kind: s.manifest.kind.to_string(),
+                    size: s.manifest.size,
+                    digest: s.manifest.digest,
+                    to: s.manifest.to,
+                    group: s.manifest.group,
+                    here: s.here,
+                })
+                .collect();
+            Ok(Response::Shares { shares })
+        }
+        #[cfg(not(target_os = "linux"))]
+        bail!("shares are only available on Linux")
+    }
+
+    async fn share_get(&self, spec: &str, dest: &std::path::Path) -> Result<()> {
+        if !dest.is_absolute() {
+            bail!("destination paths must be absolute");
+        }
+        #[cfg(target_os = "linux")]
+        {
+            self.files()?.get(spec, dest).await?;
+            Ok(())
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = spec;
+            bail!("shares are only available on Linux")
+        }
+    }
+
+    fn share_remove(&self, name: &str) -> Result<()> {
+        #[cfg(target_os = "linux")]
+        {
+            self.files()?.unpublish(name)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = name;
+            bail!("shares are only available on Linux")
+        }
+    }
+
+    fn peers(&self) -> Result<Response> {
+        #[cfg(target_os = "linux")]
+        if let Some(mesh) = &self.mesh {
+            return Ok(Response::Peers {
+                peers: mesh.peers(),
+            });
+        }
+        bail!("napd isn't part of a mesh (start it with --mesh)")
+    }
+
     async fn run(self: &Arc<Self>, mut spec: VmSpec) -> Result<VmInfo> {
         spec.validate().map_err(anyhow::Error::msg)?;
-        let mut vms = self.vms.lock().await;
+        let vms = self.vms.lock().await;
         if vms.get(&spec.name).is_some_and(|vm| vm.state.is_active()) {
             bail!("microVM {} is already running", spec.name);
         }
+        let previous_ip = vms
+            .get(&spec.name)
+            .and_then(|vm| vm.spec.net.as_ref())
+            .and_then(|n| n.assigned.as_ref())
+            .map(|a| a.ip);
+        let name = spec.name.clone();
+        self.attach_network(&mut spec, previous_ip).await?;
+        let result = self.start_vm(vms, spec).await;
+        if result.is_err() {
+            self.detach_network(&name).await;
+        }
+        result
+    }
+
+    /// Gives a `--net` VM its address and TAP device, recorded in its spec.
+    async fn attach_network(
+        &self,
+        spec: &mut VmSpec,
+        previous_ip: Option<std::net::Ipv4Addr>,
+    ) -> Result<()> {
+        let Some(net) = spec.net.as_mut() else {
+            return Ok(());
+        };
+        let backend = spec.hypervisor.as_deref().unwrap_or("the default backend");
+        if !NETWORKED_BACKENDS.contains(&backend) {
+            bail!(
+                "--net needs --hypervisor {} ({backend} has no TAP networking)",
+                NETWORKED_BACKENDS.join(", ")
+            );
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(network) = &self.network {
+            let mut assigned = network.attach(&spec.name, net, previous_ip).await?;
+            assigned.nix_cache = self.files.as_ref().and_then(|f| f.nix_cache());
+            net.assigned = Some(assigned);
+            return Ok(());
+        }
+        let _ = (net, previous_ip);
+        bail!("--net needs napd started with --network")
+    }
+
+    async fn detach_network(&self, name: &str) {
+        #[cfg(target_os = "linux")]
+        if let Some(network) = &self.network {
+            network.detach(name).await;
+        }
+        let _ = name;
+    }
+
+    async fn start_vm(
+        self: &Arc<Self>,
+        mut vms: tokio::sync::MutexGuard<'_, HashMap<String, Vm>>,
+        mut spec: VmSpec,
+    ) -> Result<VmInfo> {
         let dir = self.paths.vm_dir(&spec.name);
         create_private_dir(&dir)?;
         if !uses_temporary_image_root(spec.hypervisor.as_deref()) {
@@ -358,6 +866,7 @@ impl Daemon {
                 }
             };
             info!(%name, ?code, "microVM exited");
+            daemon.detach_network(&name).await;
             if let Some(vm) = daemon.vms.lock().await.get_mut(&name)
                 && vm.pid == pid
             {
@@ -482,7 +991,12 @@ mod backend_tests {
 
     #[test]
     fn only_image_backends_skip_the_private_directory_clone() {
-        for backend in ["firecracker", "qemu-riscv64", "cloud-hypervisor"] {
+        for backend in [
+            "firecracker",
+            "qemu-riscv64",
+            "cloud-hypervisor",
+            "wasm-kernel",
+        ] {
             assert!(uses_temporary_image_root(Some(backend)));
         }
         for backend in [None, Some("libkrun"), Some("unknown")] {

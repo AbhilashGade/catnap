@@ -60,6 +60,9 @@ fn main() -> Result<()> {
         .to_path_buf();
 
     let hv = hypervisor::backend(args.hypervisor.as_deref())?;
+    if spec.net.as_ref().is_some_and(|n| n.assigned.is_none()) {
+        anyhow::bail!("this spec asks for networking, which only napd can set up");
+    }
     let executable = std::env::current_exe()?;
 
     let agent_path = match args.agent {
@@ -139,6 +142,17 @@ fn main() -> Result<()> {
         init: format!("/{AGENT_GUEST_PATH}"),
         console_log: spec.console_log.clone(),
         log_level: args.log_level,
+        gpu: spec.gpu,
+        vfio_devices: spec.gpu_devices.clone(),
+        gpu_remote: spec.gpu_remote.clone(),
+        net: spec
+            .net
+            .as_ref()
+            .and_then(|n| n.assigned.as_ref())
+            .map(|a| hypervisor::GuestNic {
+                tap: a.tap.clone(),
+                mac: a.mac.clone(),
+            }),
     };
     let multi_tools = executable
         .with_file_name("guest-tools")
